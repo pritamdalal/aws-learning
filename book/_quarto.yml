@@ -1,0 +1,22 @@
+project:
+  type: book
+
+book:
+  title: "AWS Learning"
+  author: "Pritam Dalal"
+  date: "12/17/2026"
+  chapters:
+    - index.qmd
+    - chapters/introduction.qmd
+    - chapters/summary.qmd
+    - references/references.qmd
+
+bibliography: references/references.bib
+
+format:
+  html:
+    theme:
+      - cosmo
+      - brand
+
+
