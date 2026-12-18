@@ -1,0 +1,39 @@
+---
+title: "Networking and APIs — From FRED to S3"
+date: 2026-12-17
+status: completed
+format: html
+---
+
+## Question
+
+After the [cloud, IAM and S3 overview](20261217-data-lake-background-reading.qmd), how does a Python program move a daily rate from FRED into S3?
+
+## Verified concepts
+
+Your program is the client in two separate HTTPS exchanges. First it asks FRED for observations. Then it sends the response data to S3 as an object. When the program runs in Lambda, Lambda hosts that client. FRED still receives a request from your code.
+
+## One hour of reading
+
+1. **15 minutes** — Read [How the web works](https://developer.mozilla.org/en-US/docs/Learn_web_development/Getting_started/Web_standards/How_the_web_works) through the explanation of DNS. Picture Python in place of the browser. What does DNS help it find when it connects to `api.stlouisfed.org`?
+2. **15 minutes** — Skim [Overview of HTTP](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Overview), focusing on HTTP flow and messages. Locate the method, target, headers and body in the examples. Where does the response status appear?
+3. **10 minutes** — Read the JSON example in [FRED series observations](https://fred.stlouisfed.org/docs/api/fred/series_observations.html). Find the series ID, requested output format and observations array. Imagine substituting DGS3MO. Keep real API keys out of notes and logs.
+4. **15 minutes** — Read the opening paragraph, permissions summary and request syntax in [S3 PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html). Find the object key and request body. Skip the optional headers. What would the Python SDK send on your behalf?
+5. **5 minutes** — Draw the four arrows below from memory. Label which two carry the financial data.
+
+| Direction | Message |
+|---|---|
+| Python to FRED | GET request for a series and date range |
+| FRED to Python | Response containing observations on success |
+| Python to S3 | PUT request with the raw data in its body |
+| S3 to Python | Response reporting the result |
+
+## Check your understanding
+
+FRED returned valid observations, then S3 returned HTTP 403 Access Denied. Which step succeeded? Should you investigate DNS or S3 access first?
+
+A service response from S3 means the request reached S3. Start with the identity making the upload and whether it may write to that key. A 403 alone does not identify which policy caused the denial.
+
+## Open question for the project
+
+Which credentials does the laptop use for S3, and how will Lambda obtain its own? That is the next reading topic.

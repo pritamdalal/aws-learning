@@ -1,0 +1,33 @@
+---
+title: "Background reading for an AWS financial data lake"
+date: 2026-12-17
+status: completed
+format: html
+---
+
+## Question
+
+Which general concepts will help me understand the eight-week [data lake project](../study-plans/20261217-study-plan-data-lake.md), starting with the daily FRED download?
+
+## Proposed reading sequence
+
+Use one hour of the weekly study budget. Return to one question throughout the readings. What changes when the daily download moves from my laptop to AWS?
+
+1. **Cloud foundations** — Accounts, Regions, Availability Zones, managed services, shared responsibility and metered costs.
+2. **Networking and APIs** — DNS, HTTPS, endpoints, requests, responses and timeouts. Trace a FRED download and an S3 upload separately.
+3. **Identity and permissions** — Authentication, authorization, users, roles, temporary credentials and policies. Compare who can start a job with what the job can access.
+4. **Storage and analytics** — Object storage, keys and prefixes, Parquet, partitions and column selection. Explain which data a DuckDB query needs to read.
+5. **Compute and reliability** — Functions, virtual machines, containers, schedules, retries and monitoring. Explain how to run twice without duplicating observations.
+6. **Data history and quality** — Raw and derived datasets, revisions, publication times and reproducibility. Reconstruct Tuesday's information after a Friday correction.
+7. **Cost and scale** — Storage, requests, processing time and transfer. Compare a full laptop refresh with a daily update.
+
+## First hour and verified foundations
+
+- **15 minutes** — [What is cloud computing?](https://docs.aws.amazon.com/whitepapers/latest/aws-overview/what-is-cloud-computing.html) introduces on-demand resources and usage-based pricing. Identify the compute and storage in the project.
+- **20 minutes** — [How IAM works](https://docs.aws.amazon.com/IAM/latest/UserGuide/intro-structure.html) explains how AWS evaluates requests. Identify the caller, action and resource for an upload.
+- **20 minutes** — [What is Amazon S3?](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html) describes buckets, objects and keys. Focus on how S3 works. Sketch a key for one raw response.
+- **5 minutes** — Draw both versions of the download. Label the caller and destination for each request.
+
+## Open questions
+
+Which identity does the laptop currently use? Which series have adequate historical release information? How much data changes per sync? These need account checks or measurements during the project.

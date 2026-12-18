@@ -1,3 +1,15 @@
+# Quarto
+# Rendered pages and supporting files at any depth
+*.html
+*_files/
+
+# Local project metadata and temporary notebooks
+.quarto/
+*.quarto_ipynb
+
+# Book output
+/book/_book/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
@@ -221,7 +233,3 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
-
-**/*.quarto_ipynb
-/book/.quarto/
-/book/_book/
