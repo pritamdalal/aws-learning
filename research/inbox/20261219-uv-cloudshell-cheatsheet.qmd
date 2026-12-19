@@ -1,0 +1,222 @@
+---
+title: "uv on AWS CloudShell"
+subtitle: "One workflow for Python experiments: no pip, no venv, no activate"
+date: 2026-12-19
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-location: left
+    toc-depth: 2
+    code-copy: true
+    theme: cosmo
+    highlight-style: github
+---
+
+## The mental model
+
+uv replaces **pip**, **venv** and **Python version management** with a single tool.
+In a uv project there are only three things:
+
+| File / folder    | What it is                                    | Do you edit it?          |
+|------------------|-----------------------------------------------|--------------------------|
+| `pyproject.toml` | What you asked for (your dependencies)        | Via `uv add` / `uv remove` |
+| `uv.lock`        | Exact versions that were resolved             | Never: uv writes it      |
+| `.venv/`         | The environment itself                        | Never: disposable        |
+
+::: {.callout-tip}
+## The two commands you'll use most
+`uv add <package>` to install something, and `uv run <command>` to run anything.
+You never activate an environment. `uv run` makes sure `.venv` is in sync and runs inside it.
+:::
+
+## One-time setup
+
+```bash
+# Install uv (it lands in ~/.local/bin, which persists in CloudShell)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Pick up the PATH change
+source ~/.bashrc
+
+# Confirm
+uv --version
+
+# Later: update uv itself
+uv self update
+```
+
+## Mode 1: quick experiments (no project)
+
+Use this for throwaway scripts and quick checks.
+
+```bash
+# Run a script with packages available just for this run
+uv run --with pandas --with boto3 explore.py
+
+# Open an interactive Python with packages
+uv run --with pandas --with ipython ipython
+
+# Plain REPL with a specific Python version
+uv run --python 3.12 python
+```
+
+### Self-contained scripts (dependencies live inside the file)
+
+```bash
+# Create a new script with a pinned Python
+uv init --script explore.py --python 3.12
+
+# Add dependencies to the script's header
+uv add --script explore.py pandas boto3
+
+# Run it: uv builds the environment from the header
+uv run explore.py
+```
+
+uv writes a header like this at the top of the file:
+
+```python
+# /// script
+# requires-python = ">=3.12"
+# dependencies = [
+#     "boto3",
+#     "pandas",
+# ]
+# ///
+```
+
+::: {.callout-note}
+## Make a script directly executable
+Add `#!/usr/bin/env -S uv run --script` as the first line, run `chmod +x explore.py`,
+and then call it with `./explore.py`.
+:::
+
+## Mode 2: projects (anything you'll come back to)
+
+```bash
+# Create a project with a pinned Python
+uv init my-experiment --python 3.12
+cd my-experiment
+
+# Add / remove dependencies
+uv add pandas boto3
+uv add 'numpy>=2'               # with a version constraint
+uv add --dev pytest ruff        # development-only tools
+uv remove boto3
+
+# Run things inside the project's environment
+uv run main.py
+uv run python                   # REPL
+uv run pytest
+
+# Inspect
+uv tree                         # dependency tree
+```
+
+### Keeping things in sync
+
+```bash
+uv sync                         # make .venv match uv.lock (e.g. after a git pull)
+uv lock --upgrade               # upgrade everything within your constraints
+uv lock --upgrade-package pandas  # upgrade just one package
+```
+
+::: {.callout-tip}
+## Broken environment? Just delete it.
+`rm -rf .venv && uv sync` rebuilds it from `uv.lock` in seconds.
+:::
+
+## Python versions
+
+CloudShell's system Python is fairly old. Let uv manage the version instead.
+
+```bash
+uv python list                  # what's installed / available
+uv python install 3.12          # install a managed Python
+uv python pin 3.12              # pin the current project (writes .python-version)
+```
+
+## Command-line tools
+
+Use `uvx` for Python CLI tools you don't want inside a project.
+
+```bash
+uvx ruff check .                # run a tool once, without installing it
+uv tool install ruff            # install it permanently
+uv tool list
+uv tool uninstall ruff
+```
+
+## CloudShell housekeeping
+
+CloudShell gives you **1 GB of persistent storage in `$HOME`, per Region**.
+Only files in your home directory survive between sessions, and that's where uv keeps everything:
+
+| What                   | Default location              | Show it with      |
+|------------------------|-------------------------------|-------------------|
+| uv binary              | `~/.local/bin`                | `which uv`        |
+| Package cache          | `~/.cache/uv`                 | `uv cache dir`    |
+| Managed Pythons        | `~/.local/share/uv/python`    | `uv python dir`   |
+| Installed tools        | `~/.local/share/uv/tools`     | `uv tool dir`     |
+| Project environments   | `<project>/.venv`             | n/a               |
+
+```bash
+# How full is home?
+df -h $HOME
+
+# What's using the space?
+du -sh $(uv cache dir) $(uv python dir) ~/*/.venv 2>/dev/null
+
+# Reclaim space
+uv cache prune                  # remove unused cache entries (safe)
+uv cache clean                  # wipe the whole cache
+uv python uninstall 3.11        # remove a Python you no longer use
+rm -rf old-project/.venv        # environments are disposable
+```
+
+::: {.callout-warning}
+## Leave the cache where it is
+Keep the cache in your home directory rather than moving it to `/tmp`.
+uv works best when the cache and the environments are on the same filesystem.
+:::
+
+::: {.callout-note}
+## Other CloudShell notes
+- **AWS credentials just work.** boto3 inside a uv environment picks up CloudShell's credentials automatically.
+- **Storage is per Region.** Switching Regions gives you a different home directory, so uv needs installing there too.
+- **VPC environments don't persist `$HOME`.** If you launch CloudShell in a VPC, reinstall uv each session.
+:::
+
+## Translating from pip / venv
+
+| Old habit                                   | uv equivalent                          |
+|---------------------------------------------|----------------------------------------|
+| `python -m venv .venv`                      | `uv init` (or nothing: `uv run` creates it) |
+| `source .venv/bin/activate`                 | Not needed. Use `uv run ...`           |
+| `pip install pandas`                        | `uv add pandas`                        |
+| `pip uninstall pandas`                      | `uv remove pandas`                     |
+| `pip install -r requirements.txt`           | `uv add -r requirements.txt` (one time) |
+| `pip freeze > requirements.txt`             | Not needed. `uv.lock` does this        |
+| `pip list`                                  | `uv tree`                              |
+| `python script.py`                          | `uv run script.py`                     |
+| `pyenv install 3.12`                        | `uv python install 3.12`               |
+| `pipx run black`                            | `uvx black`                            |
+
+::: {.callout-important}
+## Stick to the project commands
+uv also has a `uv pip ...` interface. It's a compatibility layer that brings back the
+pip/venv concepts. To keep a single workflow, avoid it and use
+`uv add`, `uv remove`, `uv run` and `uv sync`.
+:::
+
+## Daily workflow at a glance
+
+```bash
+cd my-experiment
+uv add <whatever you need>
+uv run main.py
+# ...edit, run, repeat...
+```
+
+That's it. No activating, no freezing, no `requirements.txt`.

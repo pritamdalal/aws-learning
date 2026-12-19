@@ -10,6 +10,10 @@
 # Book output
 /book/_book/
 
+# AWS Lambda deployment artifacts
+/examples/lambda/*.zip
+/examples/lambda/lambda_deployment_package/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

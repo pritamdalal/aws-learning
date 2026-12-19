@@ -1,6 +1,12 @@
-# Financial data lake study plan — Round 2
+---
+title: "Financial data lake study plan — Round 2"
+date: 2026-12-17
+format:
+  html:
+    embed-resources: true
+---
 
-December 17, 2026 · [First-round answers](20261217-questions-01.md)
+[First-round answers](20261217-questions-01.html)
 
 Short answers are fine. Write “unknown” if we should turn a question into a hands-on experiment. If you have limited time, start with 1, 2, 5 and 7.
 

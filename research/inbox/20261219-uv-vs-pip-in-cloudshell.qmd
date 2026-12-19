@@ -1,0 +1,27 @@
+---
+title: "Choosing uv or pip in AWS CloudShell"
+date: 2026-12-19
+format:
+  html:
+    embed-resources: true
+---
+
+## Question
+
+Why prefer venv and pip in CloudShell? What are the tradeoffs of uv?
+
+## Verified findings
+
+[AWS lists Python, pip and Boto3](https://docs.aws.amazon.com/cloudshell/latest/userguide/vm-specs.html). The saved FRED script uses Boto3 and the standard library, so try it directly with Python. For a single test, this saves setup.
+
+For repeated work, [uv run](https://docs.astral.sh/uv/concepts/projects/run/) can supply dependencies without manual activation. With uv available, start an interactive session independent of the local project using an installed Python.
+
+```bash
+uv run --no-project --no-python-downloads --with boto3 --with requests python
+```
+
+This does not pin versions. For reproducible project work, use the repository's [lockfile](https://docs.astral.sh/uv/concepts/projects/sync/) with `uv run --locked` from the checkout. This project requires Python 3.15 or newer. A [Python download](https://docs.astral.sh/uv/concepts/python-versions/) and [dependency cache](https://docs.astral.sh/uv/concepts/cache/) can consume limited [CloudShell home storage](https://docs.aws.amazon.com/cloudshell/latest/userguide/limits.html). Pip also caches packages.
+
+## Open questions
+
+Run `command -v uv` and `python3 --version` in CloudShell to check availability. If needed, follow [Astral's installation instructions](https://docs.astral.sh/uv/getting-started/installation/).

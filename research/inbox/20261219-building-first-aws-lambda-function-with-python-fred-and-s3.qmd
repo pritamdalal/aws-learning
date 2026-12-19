@@ -1,0 +1,599 @@
+---
+title: "Building My First AWS Lambda Function — Downloading FRED Interest Rate Data into Amazon S3"
+date: "2026-12-19"
+date-title: "Research date"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    code-copy: true
+    code-overflow: wrap
+execute:
+  enabled: false
+---
+
+# Introduction and learning objectives
+
+**Question.** How can I develop and test a Python function locally, then invoke it manually from the AWS Lambda console to download one FRED interest rate series into an existing S3 bucket?
+
+**Answer.** We tested the download and upload locally, wrapped them in a Python handler, packaged the dependencies for Lambda, and invoked the handler with `{}`. The deployed function reported a successful S3 write of **16,948 rows and 268,073 bytes** to `s3://pritamdalal-data-lake-test/DGS10.csv`. A second invocation showed how reusing the execution environment reduced billed time.
+
+```{mermaid}
+flowchart LR
+  A[Console Test] -->|Empty event| B[Lambda]
+  B -->|Assumes| R[IAM execution role]
+  B -->|GetParameter| S[SSM Parameter Store]
+  S -->|Decrypted key| B
+  B -->|Request DGS10| F[FRED]
+  F -->|History| B
+  B -->|PutObject| D[Amazon S3]
+  B -->|Execution logs| L[CloudWatch Logs]
+```
+
+We used Ubuntu 26.04.1 on x86_64, Bash, uv, Python, the AWS CLI, zip and unzip. We already had a FRED API key, a configured IAM user, the bucket and an SSM SecureString. Reproducing the deployment requires permission to manage the function and role and pass that role to Lambda. Run shell examples from the project root. The code blocks document the exercise and do not execute during rendering.
+
+::: {.callout-warning}
+Each execution downloads the full history and writes the same root-level key. In a versioned bucket this creates a new current version. Check the destination before running the examples. For a different account, use your own bucket and update the IAM policy too.
+:::
+
+# Local Python environment
+
+Our root `pyproject.toml` requires Python 3.15 or later. We kept the shared `.venv` for development and used a separate staging directory for Lambda.
+
+```bash
+uv run python --version
+uname -m
+cat /etc/os-release
+uv python list --only-installed
+uv add fredapi pandas
+uv run python -c "import fredapi, pandas, numpy, boto3; print('All imports successful')"
+mkdir -p examples/lambda
+```
+
+The local interpreter was 3.15.2. Boto3 was already installed. We requested fredapi 0.5.2 and pandas 3.1.2 through `uv add`, which also installed NumPy 2.5.5 as a transitive dependency. These were the resolved versions. Running the unpinned command later may select newer versions. The project lockfile records the local resolution.
+
+# Downloading the interest rate series
+
+[DGS10](https://fred.stlouisfed.org/series/DGS10) is the 10-year Treasury constant maturity rate, reported in percent. Our first version read the key from the local environment. Keep its value out of source control and logs.
+
+```python
+import os
+from fredapi import Fred
+
+fred = Fred(api_key=os.environ["FRED_API_KEY"])
+series_id = "DGS10"
+data = fred.get_series(series_id)
+
+print(type(data))
+print(data.head(), data.tail())
+print(len(data), data.index.min(), data.index.max())
+print(data.isna().sum())
+print(data.describe())
+```
+
+The pandas Series held floating-point rates indexed by date. A value of 4.99 means 4.99%. The observed snapshot was:
+
+| Measurement | Result |
+|---|---:|
+| First date | 1962-01-02 |
+| Last date | 2026-12-17 |
+| Rows | 16,948 |
+| Nonmissing rates | 16,225 |
+| Missing rates | 723 (4.27%) |
+| Minimum / maximum | 0.52% / 15.84% |
+| Mean / median | 5.802% / 5.37% |
+| Latest rate | 4.99% |
+
+`len(data)` counts rows, while `describe()` excludes missing values from its count. We kept the dates and left missing rates blank. Filling them would introduce values the source did not report. We did not investigate the reason for every gap.
+
+# Generating CSV in memory
+
+Calling `to_csv` without a path returns a string. We labeled the index `date` and the value column `DGS10`, used ISO dates and represented missing rates with empty fields. Encoding the string as UTF-8 produces the bytes sent to S3.
+
+```python
+csv_data = data.to_csv(
+    index_label="date", header=[series_id],
+    date_format="%Y-%m-%d", na_rep="",
+)
+print("\n".join(csv_data.splitlines()[:10]))
+print(len(csv_data.encode("utf-8")))
+```
+
+```csv
+date,DGS10
+1962-01-02,4.06
+1962-01-03,4.03
+1962-01-04,3.99
+```
+
+At 268,073 bytes the CSV fit comfortably in memory. We needed no temporary file in `/tmp`. The whole process also needs memory for imports, network responses and pandas objects.
+
+# Uploading to Amazon S3
+
+```bash
+aws sts get-caller-identity
+aws s3api head-bucket --bucket pritamdalal-data-lake-test --query BucketRegion --output text
+```
+
+The CLI identified our IAM user and returned `us-east-1` for the bucket. Boto3 obtains credentials from its credential provider chain. The local test relied on local credentials. Lambda later used temporary role credentials.
+
+## Complete standalone script
+
+Save as `examples/lambda/download_fred.py`.
+
+```python
+import os
+import boto3
+from fredapi import Fred
+
+fred = Fred(api_key=os.environ["FRED_API_KEY"])
+series_id = "DGS10"
+data = fred.get_series(series_id)
+csv_data = data.to_csv(
+    index_label="date", header=[series_id],
+    date_format="%Y-%m-%d", na_rep="",
+)
+
+bucket_name = "pritamdalal-data-lake-test"
+object_key = f"{series_id}.csv"
+s3 = boto3.client("s3")
+response = s3.put_object(
+    Bucket=bucket_name, Key=object_key,
+    Body=csv_data.encode("utf-8"), ContentType="text/csv",
+)
+print(response["ResponseMetadata"]["HTTPStatusCode"])
+print(f"s3://{bucket_name}/{object_key}")
+```
+
+The entire key is `DGS10.csv`. We chose no folder prefix. The [PutObject response](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html) returned HTTP 200.
+
+## Independent verification
+
+```bash
+uv run examples/lambda/download_fred.py
+aws s3 ls s3://pritamdalal-data-lake-test/
+aws s3 cp s3://pritamdalal-data-lake-test/DGS10.csv - | sed -n '1,10p'
+```
+
+The listing showed 268,073 bytes. The header and nine sample rows matched. Our original `head -10` pipeline printed the expected lines and then reported `[Errno 32] Broken pipe`. The reader closed the pipe while the CLI was still writing. The `sed` command consumes the full stream and prints only the requested lines. Both inspections require local read or list access beyond the function's write permission.
+
+# Converting the script into a Lambda handler
+
+```bash
+cp examples/lambda/download_fred.py examples/lambda/download_fred_lambda_function.py
+```
+
+The [Python handler](https://docs.aws.amazon.com/lambda/latest/dg/python-handler.html) receives the input event and an execution context. We used neither argument yet. The handler setting combines the module name without `.py` and the function name, separated by a dot.
+
+## Initial implementation using the local environment variable
+
+```python
+import os
+import boto3
+from fredapi import Fred
+
+SERIES_ID = "DGS10"
+BUCKET_NAME = "pritamdalal-data-lake-test"
+fred = Fred(api_key=os.environ["FRED_API_KEY"])
+s3 = boto3.client("s3")
+
+def download_series(series_id):
+    return fred.get_series(series_id)
+
+def generate_csv(data, series_id):
+    return data.to_csv(
+        index_label="date", header=[series_id],
+        date_format="%Y-%m-%d", na_rep="",
+    )
+
+def upload_to_s3(csv_data, bucket_name, object_key):
+    return s3.put_object(
+        Bucket=bucket_name, Key=object_key,
+        Body=csv_data.encode("utf-8"), ContentType="text/csv",
+    )
+
+def lambda_handler(event, context):
+    data = download_series(SERIES_ID)
+    csv_data = generate_csv(data, SERIES_ID)
+    object_key = f"{SERIES_ID}.csv"
+    response = upload_to_s3(csv_data, BUCKET_NAME, object_key)
+    return {
+        "status_code": response["ResponseMetadata"]["HTTPStatusCode"],
+        "series_id": SERIES_ID,
+        "observations": len(data),
+        "bytes": len(csv_data.encode("utf-8")),
+        "s3_uri": f"s3://{BUCKET_NAME}/{object_key}",
+    }
+
+if __name__ == "__main__":
+    result = lambda_handler({}, None)
+    print(result)
+```
+
+```bash
+uv run examples/lambda/download_fred_lambda_function.py
+```
+
+Running the file directly enters the `__main__` block. Lambda imports the module, initializes the clients and calls the handler itself. The local invocation made real network calls and reproduced the original results. It did not test the execution role.
+
+# Building the Lambda deployment package
+
+We chose a ZIP for a single function. Layers can share dependencies across functions. Container images give more control over the runtime and native libraries. The local Ubuntu virtual environment included binaries for Python 3.15. Lambda needed Linux x86_64 wheels for Python 3.14 on Amazon Linux 2023.
+
+## Stage and test dependencies
+
+```bash
+mkdir -p examples/lambda/lambda_deployment_package
+uv pip install \
+    --target examples/lambda/lambda_deployment_package \
+    --python 3.14 \
+    --python-platform x86_64-manylinux_2_28 \
+    --only-binary :all: \
+    fredapi pandas
+
+du -sh examples/lambda/lambda_deployment_package
+du -sh examples/lambda/lambda_deployment_package/* | sort -hr
+PYTHONPATH=examples/lambda/lambda_deployment_package python3.14 -B -c '
+import fredapi, pandas, numpy
+for module in (fredapi, pandas, numpy):
+    print(module.__file__)
+'
+```
+
+`uv pip install --target` populated the staging directory independently of the root lockfile. The platform flag targets compatible Linux wheels and `--only-binary :all:` prevents local source builds. All three imports resolved inside the staging directory using Python 3.14.10. The `-B` flag avoided writing bytecode caches.
+
+| Staged component | Observed disk usage |
+|---|---:|
+| pandas 3.1.2 | 46 MiB |
+| NumPy 2.5.5 | 30 MiB |
+| numpy.libs | 23 MiB |
+| tzdata 2026.6 | 2.7 MiB |
+| dateutil from python-dateutil 4.0.0 | 368 KiB |
+| fredapi 0.5.2 | 32 KiB |
+
+::: {.callout-note}
+We used Lambda's bundled boto3. [AWS packaging guidance](https://docs.aws.amazon.com/lambda/latest/dg/python-package.html) recommends including all dependencies, including the SDK, to avoid version conflicts. Staged libraries such as dateutil take precedence over runtime copies. For repeatable builds, resolve and pin the complete set for Python 3.14 and test it together in a clean staging directory.
+:::
+
+## Assemble and inspect the archive
+
+```bash
+cp examples/lambda/download_fred_lambda_function.py examples/lambda/lambda_deployment_package/
+(
+    cd examples/lambda/lambda_deployment_package || exit 1
+    zip -rq ../download_fred_lambda_function.zip .
+)
+ls -lh examples/lambda/download_fred_lambda_function.zip
+unzip -l examples/lambda/download_fred_lambda_function.zip | grep download_fred_lambda_function.py
+unzip -l examples/lambda/download_fred_lambda_function.zip | tail -2
+```
+
+The subshell keeps the calling shell at the project root. Zipping from inside the directory puts the handler at the archive root. The first build gave these measurements before the SSM edit.
+
+| Measurement | Observed |
+|---|---:|
+| Dependency directory disk usage | 102 MiB |
+| ZIP, rounded | 28 MiB |
+| Uncompressed file contents | 97,525,116 bytes |
+| Archive entries | 3,477 |
+
+`du` measures allocated disk space. The ZIP listing sums file lengths. Both the 50 MB direct upload limit and the 250 MB uncompressed limit including layers left room for our build. See [Lambda quotas](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html).
+
+Suggested additions to the root `.gitignore` keep generated artifacts out of version control.
+
+```text
+examples/lambda/lambda_deployment_package/
+examples/lambda/*.zip
+```
+
+# IAM execution roles
+
+In IAM we chose **Roles → Create role → AWS service → Lambda**, attached `AWSLambdaBasicExecutionRole` and named the role `lambda-fred-download-test-role`. [Lambda assumes this role](https://docs.aws.amazon.com/lambda/latest/dg/lambda-intro-execution-role.html) automatically.
+
+```{mermaid}
+flowchart TD
+  L[Lambda service] -->|Trust policy permits AssumeRole| R[lambda-fred-download-test-role]
+  R -->|Managed policy| C[Write CloudWatch logs]
+  R -->|AllowWriteFredDGS10| D[Write DGS10.csv]
+  R -->|AllowReadFredApiKey| P[Read FRED_API_KEY]
+```
+
+## Trust policy
+
+This answers who can assume the role.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": {"Service": "lambda.amazonaws.com"},
+    "Action": "sts:AssumeRole"
+  }]
+}
+```
+
+## Permissions policies
+
+The [AWS-managed logging policy](https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AWSLambdaBasicExecutionRole.html) grants the following actions.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
+    "Resource": "*"
+  }]
+}
+```
+
+On the role's **Permissions** tab we chose **Add permissions → Create inline policy → JSON** and saved this as `AllowWriteFredDGS10`.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "AllowWriteFredDGS10",
+    "Effect": "Allow",
+    "Action": "s3:PutObject",
+    "Resource": "arn:aws:s3:::pritamdalal-data-lake-test/DGS10.csv"
+  }]
+}
+```
+
+The object ARN limits this grant to one key. It allows overwrites and grants no list, read or delete actions. A new series written to another key would require a policy change.
+
+# Securely managing the FRED API key
+
+| Option | Trade-off for this exercise |
+|---|---|
+| Lambda environment variable | Compatible with the initial code. Value managed in function configuration. |
+| Parameter Store SecureString | Reuses our existing encrypted parameter. Standard parameters at standard throughput incur no additional Parameter Store charge. |
+| Secrets Manager | Supports managed rotation workflows where configured. Typical storage price is \$0.40 per secret per month plus API calls. |
+
+We chose Parameter Store. We inspected metadata without printing the key.
+
+```bash
+aws ssm describe-parameters --region us-east-1 \
+    --query "Parameters[?Type=='SecureString'].[Name,Type,KeyId]" --output table
+aws sts get-caller-identity --query Account --output text
+```
+
+The existing parameter was `FRED_API_KEY` in `us-east-1`, encrypted under `alias/aws/ssm`. We added the following inline policy named `AllowReadFredApiKey`. Replace the example account ID with your account ID.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "AllowReadFredApiKey",
+    "Effect": "Allow",
+    "Action": "ssm:GetParameter",
+    "Resource": "arn:aws:ssm:us-east-1:123456789012:parameter/FRED_API_KEY"
+  }]
+}
+```
+
+Unlike the S3 object ARN, this parameter ARN includes a Region and account ID. With the default AWS-managed SSM key we needed no separate decrypt grant. A customer-managed key requires authorization for `kms:Decrypt`. See [Parameter Store access control](https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-access.html).
+
+::: {.callout-warning}
+`WithDecryption=True` returns plaintext to the application. Never print the response, key or request URLs containing credentials. Module-level retrieval saves requests during reuse. An existing environment can retain the old value after a key change.
+:::
+
+# Final Lambda implementation
+
+The consolidated `examples/lambda/download_fred_lambda_function.py` below follows the tested workflow. SSM retrieval happens once per module initialization. Every invocation calls `download_series` for fresh data, `generate_csv` to format it and `upload_to_s3` to write it. The handler returns a JSON-compatible summary.
+
+```python
+import boto3
+from fredapi import Fred
+
+SERIES_ID = "DGS10"
+BUCKET_NAME = "pritamdalal-data-lake-test"
+PARAMETER_NAME = "FRED_API_KEY"
+AWS_REGION = "us-east-1"
+
+ssm = boto3.client("ssm", region_name=AWS_REGION)
+s3 = boto3.client("s3", region_name=AWS_REGION)
+parameter = ssm.get_parameter(
+    Name=PARAMETER_NAME,
+    WithDecryption=True,
+)
+fred = Fred(api_key=parameter["Parameter"]["Value"])
+
+def download_series(series_id):
+    return fred.get_series(series_id)
+
+def generate_csv(data, series_id):
+    return data.to_csv(
+        index_label="date", header=[series_id],
+        date_format="%Y-%m-%d", na_rep="",
+    )
+
+def upload_to_s3(csv_data, bucket_name, object_key):
+    return s3.put_object(
+        Bucket=bucket_name, Key=object_key,
+        Body=csv_data.encode("utf-8"), ContentType="text/csv",
+    )
+
+def lambda_handler(event, context):
+    data = download_series(SERIES_ID)
+    csv_data = generate_csv(data, SERIES_ID)
+    object_key = f"{SERIES_ID}.csv"
+    response = upload_to_s3(csv_data, BUCKET_NAME, object_key)
+    return {
+        "status_code": response["ResponseMetadata"]["HTTPStatusCode"],
+        "series_id": SERIES_ID,
+        "observations": len(data),
+        "bytes": len(csv_data.encode("utf-8")),
+        "s3_uri": f"s3://{BUCKET_NAME}/{object_key}",
+    }
+
+if __name__ == "__main__":
+    result = lambda_handler({}, None)
+    print(result)
+```
+
+## Test and update the ZIP
+
+```bash
+uv run examples/lambda/download_fred_lambda_function.py
+cp examples/lambda/download_fred_lambda_function.py examples/lambda/lambda_deployment_package/
+(
+    cd examples/lambda/lambda_deployment_package || exit 1
+    zip ../download_fred_lambda_function.zip download_fred_lambda_function.py
+)
+unzip -p examples/lambda/download_fred_lambda_function.zip download_fred_lambda_function.py | sed -n '1,30p'
+```
+
+We verified the updated module inside the ZIP. Only the handler changed. When dependencies change, build a fresh archive from a clean staging directory to avoid retaining obsolete files.
+
+# Creating and deploying the Lambda function
+
+1. In the Lambda console, select **US East (N. Virginia)**. Open **Event Functions** or **Functions**, choose **Create function** and **Author from scratch**.
+2. Choose the runtime and architecture below. Expand the execution role settings and choose **Use an existing role**. Select the role we created and create the function.
+3. Under **Code → Code source → Upload from → .zip file**, upload `examples/lambda/download_fred_lambda_function.zip` and save.
+4. Under **Code → Runtime settings → Edit**, set the handler and save. Under **Configuration → General configuration → Edit**, set memory and timeout and save.
+
+| Setting | Value used in the walkthrough |
+|---|---|
+| Function name suggested in the exercise | `fred-download-test` |
+| Region | `us-east-1` |
+| Runtime / architecture | Python 3.14 / x86_64 |
+| Execution role | `lambda-fred-download-test-role` |
+| Handler | `download_fred_lambda_function.lambda_handler` |
+| Memory | 512 MB |
+| Timeout | 60 seconds |
+| Ephemeral storage | 512 MB |
+| Networking and invocation | No VPC attachment, function URL or automatic trigger |
+
+[CPU scales with configured memory](https://docs.aws.amazon.com/lambda/latest/dg/configuration-memory.html). The [timeout](https://docs.aws.amazon.com/lambda/latest/dg/configuration-timeout.html) caps execution time. A 60-second timeout does not reserve a minute of billed compute. The original three-second default would have been too short for either observed handler run.
+
+# Manually invoking and verifying the function
+
+On **Test**, create a private event such as `manual-fred-download-test`. Replace the template with the following input, save and choose **Test**.
+
+```json
+{}
+```
+
+The [console test](https://docs.aws.amazon.com/lambda/latest/dg/testing-functions.html) invokes the deployed handler synchronously. Lambda supplies the context. With the series configured in code, an empty object is sufficient. The first invocation returned:
+
+```json
+{
+  "status_code": 200,
+  "series_id": "DGS10",
+  "observations": 16948,
+  "bytes": 268073,
+  "s3_uri": "s3://pritamdalal-data-lake-test/DGS10.csv"
+}
+```
+
+The status came from the S3 response. Locally and in Lambda, the reported row and byte counts agreed. We independently inspected the local upload. Equal counts alone do not establish byte-for-byte identity. To check the deployed write using local credentials with read access, inspect the last modified time and size after the test.
+
+```bash
+aws s3api head-object --bucket pritamdalal-data-lake-test --key DGS10.csv \
+    --query '[LastModified,ContentLength,ContentType]'
+```
+
+The test log showed `START` and `END` around each request and a `REPORT` with timing and memory. Use the request ID to locate an invocation in CloudWatch Logs. We tested `$LATEST`.
+
+# Cold and warm starts
+
+```{mermaid}
+flowchart TD
+  A[Invocation] --> B{Reusable environment available?}
+  B -->|No| C[Start runtime and import modules]
+  C --> D[Initialize clients and retrieve key]
+  D --> E[Run handler]
+  B -->|Yes| E
+  E --> F[Return result]
+  F --> G[Environment may be frozen for reuse or retired]
+```
+
+| REPORT field or derived quantity | First invocation | Second invocation |
+|---|---:|---:|
+| Init Duration | 3,045.55 ms | Not reported |
+| Duration | 8,346.12 ms | 8,069.30 ms |
+| Billed Duration | 11,392 ms | 8,070 ms |
+| Memory Size | 512 MB | 512 MB |
+| Max Memory Used | 193 MB | 194 MB |
+| Peak as share of configured memory | 37.7% | 37.9% |
+| Compute consumption | 5.696 GB-s | 4.035 GB-s |
+
+The first billed duration is 3,045.55 + 8,346.12 = 11,391.67 ms rounded up. The second report had no initialization field and billed only the rounded handler time. This is consistent with a warm invocation. The difference was 3,322 ms, or **29.2% less billed compute** at the same memory setting. Handler time itself fell by only 276.82 ms.
+
+The [execution environment lifecycle](https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html) permits reuse without guaranteeing a retention period. Plan for cold starts on a daily schedule. Two observations cannot predict typical latency or prove which operation dominated. Peak memory can reflect earlier invocations in a reused environment.
+
+# Lambda pricing
+
+Using [Lambda pricing](https://aws.amazon.com/lambda/pricing/) for standard x86 compute in us-east-1, the estimate uses \$0.0000166667 per GB-second and \$0.20 per million requests. Check rates and account allowances before budgeting.
+
+```text
+GB-seconds = (configured MB / 1024) × billed seconds
+Cold run   = (512 / 1024) × 11.392 = 5.696 GB-s
+Warm run   = (512 / 1024) ×  8.070 = 4.035 GB-s
+Per run    = GB-seconds × 0.0000166667 USD + 0.00000020 USD
+```
+
+| Scenario | Estimated Lambda charge before allowances |
+|---|---:|
+| One observed cold run | \$0.00009513 |
+| One observed warm run | \$0.00006745 |
+
+The projections below use the cold observation for every run, 30 days per month and 365 days per year. Calculations use unrounded per-run estimates.
+
+| Frequency | Runs per 30 days | Monthly USD | Annual USD |
+|---|---:|---:|---:|
+| Daily | 30 | 0.0029 | 0.035 |
+| Hourly | 720 | 0.0685 | 0.833 |
+| Every 15 minutes | 2880 | 0.2740 | 3.333 |
+| Every 5 minutes | 8640 | 0.8220 | 10.000 |
+| Every minute | 43200 | 4.1098 | 50.002 |
+
+Daily use would consume 170.88 GB-seconds and 30 requests per 30 days. That fits within the monthly Lambda free tier of 400,000 GB-seconds and one million requests if available. These are estimates for Lambda only. S3 storage, object versions, requests, CloudWatch Logs ingestion and retention, and applicable KMS or network charges are separate. Measure both billed time and memory when comparing configurations.
+
+# Troubleshooting
+
+| Symptom | First check |
+|---|---|
+| Missing Python package | Inspect ZIP contents and the staged import paths. |
+| Native NumPy or pandas import failure | Check the Python minor version, Linux wheel compatibility, architecture and `numpy.libs`. |
+| Module or handler missing | Confirm the module is at the ZIP root and the handler matches the function name. |
+| S3 access denied | Check the execution role, exact object ARN, bucket policy and any KMS key requirements. |
+| SSM lookup or decrypt fails | Check Region, case-sensitive name, account, `ssm:GetParameter` and the key policy. |
+| Timeout | Compare initialization and handler durations. Check outbound connectivity to FRED. |
+| Out of memory | Inspect peak memory, raise allocation and retest. |
+| Old behavior after editing | Compare the ZIP member with the source and confirm the uploaded version. |
+| Broken pipe during CLI preview | Use `sed -n '1,10p'` to consume the stream. |
+
+# Cleanup and resource management
+
+No cleanup was performed as part of the lesson. To retire the test, remove any triggers added later and delete the test function. Review its CloudWatch log group separately and decide whether to retain the logs. Remove the dedicated execution role only after checking for other users of it. Check object versions if storage costs matter.
+
+::: {.callout-important}
+Preserve the existing bucket, unrelated objects and shared SSM parameter. Only remove `DGS10.csv` if you no longer need the data. Deleting a Lambda function does not remove all related resources.
+:::
+
+# Summary and key lessons
+
+**Verified in the exercise.** The Python 3.14 package loaded, the role allowed the SSM lookup and S3 write, and the deployed handler returned the same summary as the local run. The second invocation incurred no separately reported initialization time.
+
+**Open questions.** We did not measure the FRED request, parsing, CSV serialization or S3 upload separately. We did not test lower memory settings, key rotation during reuse or a daily schedule. The observed timing difference is specific to these two runs.
+
+# Follow-up exercises
+
+1. Find both request IDs in CloudWatch Logs. Add `time.perf_counter()` timing around each operation without logging credentials.
+2. Compare repeated cold and warm runs at 256, 384, 512 and 1,024 MB. Compare cost per successful invocation.
+3. Accept an allowlisted series ID from the event and adjust object permissions to match.
+4. Invoke with the AWS CLI, then try EventBridge Scheduler for a daily run.
+5. Compare a layer with the current ZIP. Automate a clean deployment build and capture the infrastructure as code.
+
+# References
+
+- **Data and development:** [FRED DGS10](https://fred.stlouisfed.org/series/DGS10), [fredapi](https://pypi.org/project/fredapi/), [pandas Series.to_csv](https://pandas.pydata.org/docs/reference/api/pandas.Series.to_csv.html), [Python module execution](https://docs.python.org/3/library/__main__.html), [uv CLI](https://docs.astral.sh/uv/reference/cli/).
+- **AWS deployment:** [Python runtimes](https://docs.aws.amazon.com/lambda/latest/dg/lambda-python.html), [ZIP deployment](https://docs.aws.amazon.com/lambda/latest/dg/python-package.html), [console tests](https://docs.aws.amazon.com/lambda/latest/dg/testing-functions.html).
+- **Identity and data access:** [Boto3 credentials](https://boto3.amazonaws.com/v1/documentation/api/latest/guide/credentials.html), [execution roles](https://docs.aws.amazon.com/lambda/latest/dg/lambda-intro-execution-role.html), [SecureString encryption](https://docs.aws.amazon.com/systems-manager/latest/userguide/secure-string-parameter-kms-encryption.html), [S3 PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html).
+- **Operations and cost:** [Python logs](https://docs.aws.amazon.com/lambda/latest/dg/python-logging.html), [Lambda pricing](https://aws.amazon.com/lambda/pricing/), [Systems Manager pricing](https://aws.amazon.com/systems-manager/pricing/), [Secrets Manager pricing](https://aws.amazon.com/secrets-manager/pricing/).

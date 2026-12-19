@@ -1,6 +1,12 @@
-# AWS study plan 01 — From daily FRED rates to an options backtest
+---
+title: "AWS study plan 01 — From daily FRED rates to an options backtest"
+date: 2026-12-17
+format:
+  html:
+    embed-resources: true
+---
 
-December 17, 2026 · [Project requirements](20261217-questions-01.md) · [Architecture answers](20261217-questions-02.md)
+[Project requirements](20261217-questions-01.html) · [Architecture answers](20261217-questions-02.html)
 
 **First milestone by week 2** — With your laptop off, AWS retrieves one interest-rate series each day and saves the original response in S3. From your laptop, you can verify what ran and inspect the result.
 

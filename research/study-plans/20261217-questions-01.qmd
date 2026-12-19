@@ -1,3 +1,11 @@
+---
+title: "Financial data lake study plan — Round 1"
+date: 2026-12-17
+format:
+  html:
+    embed-resources: true
+---
+
 This is a round of preliminary questions that Codex asked me about my usecases.
 
 

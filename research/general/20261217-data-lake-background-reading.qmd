@@ -9,7 +9,7 @@ format:
 
 ## Question
 
-Which general concepts will help me understand the eight-week [data lake project](../study-plans/20261217-study-plan-data-lake.md), starting with the daily FRED download?
+Which general concepts will help me understand the eight-week [data lake project](../study-plans/20261217-study-plan-data-lake.html), starting with the daily FRED download?
 
 ## Proposed reading sequence
 

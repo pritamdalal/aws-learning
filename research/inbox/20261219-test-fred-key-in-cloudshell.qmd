@@ -1,0 +1,58 @@
+---
+title: "Testing a FRED key from Parameter Store in CloudShell"
+date: 2026-12-19
+format:
+  html:
+    embed-resources: true
+---
+
+## Question
+
+How can I test the FRED key referenced by a Lambda environment variable in CloudShell?
+
+## Verified findings
+
+Open [CloudShell](https://docs.aws.amazon.com/cloudshell/latest/userguide/welcome.html) in the parameter's account and Region. CloudShell uses your signed-in identity. Lambda's environment variables and execution role do not carry over.
+
+Paste this block into Bash. At the prompt enter the exact Parameter Store **Name**, including any leading slash. The [Boto3 GetParameter call](https://docs.aws.amazon.com/boto3/latest/reference/services/ssm/client/get_parameter.html) requests decryption. The [FRED series endpoint](https://fred.stlouisfed.org/docs/api/fred/series.html) should return UNRATE Unemployment Rate. Avoid logging the URL because it includes the key.
+
+```bash
+cat > fred_check.py <<'PY'
+import json
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import urlopen
+
+import boto3
+from botocore.exceptions import ClientError
+
+
+def main():
+    name = input("SSM parameter name or path (not the key): ").strip()
+    ssm = boto3.client("ssm")
+    try:
+        key = ssm.get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"].strip()
+    except ClientError as exc:
+        raise SystemExit(f"SSM in {ssm.meta.region_name}: {exc.response['Error']['Code']}") from None
+
+    print("Parameter retrieved. Checking FRED...")
+    query = urlencode(dict(series_id="UNRATE", api_key=key, file_type="json"))
+    try:
+        with urlopen("https://api.stlouisfed.org/fred/series?" + query, timeout=15) as response:
+            series = json.load(response)["seriess"][0]
+        print(series["id"], series["title"])
+    except HTTPError as exc:
+        raise SystemExit(f"FRED returned HTTP {exc.code}. Check the stored key format.") from None
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        raise SystemExit("Could not connect to FRED or read its response.") from None
+
+
+if __name__ == "__main__":
+    main()
+PY
+python3 fred_check.py
+```
+
+## Open questions
+
+This assumes the stored value is the raw FRED key. ParameterNotFound suggests checking the account, Region and path. AccessDeniedException warrants checking ssm:GetParameter and, for an encrypted value, kms:Decrypt on the relevant key. Live access remains unverified.
