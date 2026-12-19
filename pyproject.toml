@@ -2,4 +2,6 @@
 name = "aws-learning"
 version = "0.1.0"
 requires-python = ">=3.15"
-dependencies = []
+dependencies = [
+    "boto3[crt]>=1.45.5",
+]

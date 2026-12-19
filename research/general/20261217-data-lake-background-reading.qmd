@@ -2,7 +2,9 @@
 title: "Background reading for an AWS financial data lake"
 date: 2026-12-17
 status: completed
-format: html
+format:
+  html:
+    embed-resources: true  
 ---
 
 ## Question

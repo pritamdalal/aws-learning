@@ -2,7 +2,9 @@
 title: "Networking and APIs — From FRED to S3"
 date: 2026-12-17
 status: completed
-format: html
+format:
+  html:
+    embed-resources: true
 ---
 
 ## Question

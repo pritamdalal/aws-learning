@@ -1,0 +1,44 @@
+---
+title: "Reading 5 — How should a data lake keep history?"
+date: 2026-12-18
+status: completed
+format:
+  html:
+    embed-resources: true
+---
+
+## Question
+
+If Friday brings a correction to Monday’s rate, how can you retain both values and still sync only the analysis data?
+
+## Verified concepts
+
+An S3 object key is the full name within a bucket. A prefix is the beginning of that name. With versioning enabled, writing the same key again creates another version. A new key preserves a separate object even without versioning.
+
+## Reading · 35 minutes
+
+1. **10 min** — [Object keys](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html). Focus on the flat namespace and folder examples. Identify the complete key in each example below.
+2. **10 min** — [Organizing objects using prefixes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-prefixes.html). Compare listing by prefix with grouping results using a delimiter. Which prefix excludes all raw downloads?
+3. **15 min** — [S3 Versioning](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html). Read about overwrites, delete markers and storage costs. Explain why retaining many versions of a large Parquet file could affect your budget.
+
+## Check · 10 minutes
+
+Suppose these three keys are in your practice bucket.
+
+```text
+practice/raw/fred/DGS3MO/fetch_date=2026-12-14/run-a.json
+practice/raw/fred/DGS3MO/fetch_date=2026-12-18/run-b.json
+practice/analysis/rates/year=2026/part-01.parquet
+```
+
+Which prefix should your manual laptop sync use? Can the two raw filenames alone prove what a trader knew on Tuesday?
+
+::: {.callout-tip collapse="true"}
+## Answer
+
+Use `practice/analysis/`. Both snapshots survive under distinct keys. The filenames describe collection dates. For a backtest, preserve the observation date and when each revision became available. A rate downloaded Friday might have been public earlier. Even an S3 version timestamp cannot settle that question.
+:::
+
+## Open question
+
+Does your chosen rate series provide enough publication history to reconstruct a decision before market close? Flag uncertain times before using the data in a backtest.

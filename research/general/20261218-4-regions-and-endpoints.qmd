@@ -1,0 +1,36 @@
+---
+title: "Reading 4 — Where does an AWS request go?"
+date: 2026-12-18
+status: planned
+format:
+  html:
+    embed-resources: true
+---
+
+## Question
+
+When you run Python in Chicago, what determines where the request is sent and where the data lives?
+
+## Verified concepts
+
+An AWS Region is a geographic area containing multiple isolated Availability Zones. An endpoint is the service address a client contacts. The client’s configured Region helps the SDK choose an endpoint. A laptop’s time zone determines neither the bucket location nor the SDK configuration.
+
+## Reading · 35 minutes
+
+1. **15 min** — [Regions and Availability Zones](https://docs.aws.amazon.com/global-infrastructure/latest/regions/aws-regions-availability-zones.html). Sketch one Region containing two zones. Describe a failure affecting one zone and one affecting an entire Region.
+2. **10 min** — [AWS service endpoints](https://docs.aws.amazon.com/general/latest/gr/rande.html). Focus on regional endpoints. Identify the service name and Region in an example hostname. Skip specialized endpoint types.
+3. **10 min** — [Region settings in AWS SDKs](https://docs.aws.amazon.com/sdkref/latest/guide/feature-region.html). Locate the shared configuration file setting and the Python guidance. Distinguish choosing an endpoint from choosing credentials.
+
+## Check · 10 minutes
+
+Draw your laptop, FRED, a Lambda function and a general purpose S3 bucket. Suppose the bucket and function are in Ohio. You travel to California and change your default SDK Region. Which resources have moved?
+
+::: {.callout-tip collapse="true"}
+## Answer
+
+Only your laptop moved. Changing a client default can affect future requests. It does not relocate existing AWS resources. Label FRED as an external API whose deployment location you have not established.
+:::
+
+## Open question
+
+Which Region holds the practice bucket? Compare its console details with the Region selected by your Python client before choosing where to deploy Lambda.

@@ -1,0 +1,41 @@
+---
+title: "Reading 6 — What happens when the laptop is off?"
+date: 2026-12-18
+status: completed
+format:
+  html:
+    embed-resources: true
+---
+
+## Question
+
+Who starts the FRED download, who writes to S3, and what happens if the job fails halfway through?
+
+## Verified concepts
+
+EventBridge Scheduler invokes Lambda asynchronously. The scheduler role authorizes invocation. Lambda assumes the function’s execution role when the code accesses AWS resources. Successful delivery to Lambda leaves the outcome of the Python code to be checked separately.
+
+## Reading · 35 minutes
+
+1. **5 min** — [What is Lambda?](https://docs.aws.amazon.com/lambda/latest/dg/welcome.html). Identify what AWS runs and what you still supply.
+2. **10 min** — [Scheduling a Lambda function](https://docs.aws.amazon.com/lambda/latest/dg/with-eventbridge-scheduler.html). Find the target, invocation permission, retry settings and failed delivery destination. Read without creating resources.
+3. **10 min** — [Lambda execution roles](https://docs.aws.amazon.com/lambda/latest/dg/lambda-intro-execution-role.html). Separate permission to write logs from permission to store a FRED snapshot. Consider who needs access to the FRED API key.
+4. **10 min** — [Asynchronous errors and retries](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-error-handling.html). Find what happens after a function error and why duplicate events are possible.
+
+## Check · 10 minutes
+
+For each case, decide where to investigate first.
+
+- Scheduler lacks permission to invoke Lambda.
+- Lambda starts, retrieves FRED data and gets an S3 access denial.
+- The upload succeeds, but the function times out before reporting success.
+
+::: {.callout-tip collapse="true"}
+## Answer
+
+First, inspect Scheduler delivery and its role. Second, inspect function logs, the execution role and bucket permissions. Third, expect a possible retry. Keep an identifier for the logical run across attempts. Preserve raw attempts if useful, but let a repeated attempt publish the same analysis result only once. A genuine new revision must still be retained.
+:::
+
+## Open question
+
+How will you distinguish a failed download from a successful check on a holiday with no new rate? Decide which timestamp and status to record for each.
