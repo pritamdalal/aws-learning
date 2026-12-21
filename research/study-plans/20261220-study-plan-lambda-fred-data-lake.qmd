@@ -1,0 +1,471 @@
+---
+title: "AWS study plan 02 — Building a FRED data lake with Lambda and S3"
+date: 2026-12-20
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    code-copy: true
+execute:
+  enabled: false
+---
+
+After reviewing your [December 19 research note](../inbox/20261219-building-first-aws-lambda-function-with-python-fred-and-s3.qmd), I think you're at a particularly interesting point in your AWS learning journey. You've moved from learning individual AWS services to building a small, functional data engineering system.
+
+My recommendation is to **continue developing this data lake as your primary learning project**, introducing new AWS services and concepts as you encounter problems they solve.
+
+# Where you are today
+
+Between yesterday's work with Codex and your session with Nate, you've already covered quite a bit.
+
+| Topic | Experience so far |
+|---|---|
+| Lambda | Python handlers, deployment, invocation |
+| Python packaging | ZIP files, pandas, NumPy, fredapi, Linux compatibility |
+| S3 | Reading and writing objects across buckets |
+| IAM | Execution roles, trust policies, least privilege |
+| Systems Manager | Securely retrieving the FRED API key |
+| CloudWatch | Execution logs, memory consumption, execution duration |
+| Scheduling | Weekday execution at 4 p.m. CT |
+| Data engineering | Ingestion, filtering and writing processed data to a second bucket |
+| AWS economics | Lambda pricing, memory allocation, cold and warm starts |
+
+You've also already addressed one of the follow-up exercises from yesterday's research note by scheduling your Lambda.
+
+Conceptually, you're working toward this architecture.
+
+```text
+            EventBridge Scheduler
+              Weekdays at 4 PM CT
+                       │
+                       ▼
+FRED API ──────► Ingestion Lambda ◄──── Parameter Store
+                       │
+                       ▼
+                S3 Bronze Bucket
+                   Raw data
+                       │
+                       ▼
+             Transformation Lambda
+                       │
+                       ▼
+                S3 Silver Bucket
+          Cleaned, standardized data
+                       │
+                       ▼
+               Analytics Lambda
+                       │
+                       ▼
+                 S3 Gold Bucket
+              Analysis-ready data
+```
+
+I'm assuming the two Lambdas are capable of forming the first part of this pipeline. I don't yet know whether you and Nate connected them through an automatic trigger. The additional step from silver to gold is something we'll build toward as we introduce more financial time series.
+
+# My recommended study sequence
+
+| Order | Study topic | Priority | Primary learning objective |
+|---|---|---|---|
+| 1 | Lambda layers | Very high | Manage and reuse Python dependencies |
+| 2 | S3 event notifications | Very high | Build an event-driven data pipeline |
+| 3 | CloudWatch monitoring and alarms | Very high | Operate and troubleshoot a scheduled pipeline |
+| 4 | Lambda error handling and retries | Very high | Build reliable, recoverable pipelines |
+| 5 | S3 data lake organization | High | Design a maintainable storage architecture |
+| 6 | Lambda configuration and parameterization | High | Generalize ingestion across FRED series |
+| 7 | Infrastructure as Code | High | Make deployments reproducible |
+| 8 | Parquet, Glue Data Catalog and Athena | High | Query your data lake using SQL |
+| 9 | Step Functions | Medium | Orchestrate more complex workflows |
+| 10 | Lambda performance and cost optimization | Medium | Optimize resource allocation using measurements |
+
+# Study Lambda layers next
+
+**Yes, I would absolutely make Lambda layers your next research topic.**
+
+Yesterday's packaging exercise provides an excellent foundation for understanding why layers exist.
+
+You built a deployment package containing something conceptually like this.
+
+```text
+lambda_function.zip
+├── lambda_function.py
+├── fredapi/
+├── pandas/
+├── numpy/
+├── numpy.libs/
+└── Other dependencies
+```
+
+With Lambda layers, you could separate your application code from its dependencies.
+
+```text
+Function deployment package
+└── lambda_function.py
+
+Lambda layer
+└── python/
+    ├── fredapi/
+    ├── pandas/
+    ├── numpy/
+    ├── numpy.libs/
+    └── Other dependencies
+```
+
+Lambda makes the layer contents available under `/opt` in the execution environment.
+
+This becomes particularly interesting now that you have two Lambdas that could potentially share dependencies.
+
+## Questions I would investigate
+
+- What exactly is a Lambda layer?
+- How does Lambda discover Python packages inside a layer?
+- How do we build a layer using our existing `uv` environment?
+- How do Python 3.14, Linux and x86_64 compatibility affect the build?
+- How are layers published and versioned?
+- Can multiple functions reference the same layer?
+- What happens when we publish a new version of a layer?
+- How do layers affect deployment size, cold starts and pricing?
+- When should we use a layer versus a self-contained ZIP or container image?
+
+## Suggested hands-on exercise
+
+Take yesterday's FRED Lambda and work through these steps.
+
+1. Build a Python dependency layer.
+2. Publish the layer to AWS.
+3. Attach it to a test copy of the existing function.
+4. Deploy a ZIP containing only your application code.
+5. Verify that it produces the same CSV for the same input.
+6. Compare deployment package sizes and execution metrics.
+7. Investigate sharing pandas and NumPy with Nate's transformation Lambda.
+
+I would retain your existing scheduled function as a working baseline during this experiment.
+
+One important distinction is that layers primarily provide **dependency management and deployment convenience**. They do not guarantee faster cold starts, and the total uncompressed deployment size limit still applies.
+
+See [Working with Python Lambda layers](https://docs.aws.amazon.com/lambda/latest/dg/python-layers.html) and [Managing Lambda dependencies with layers](https://docs.aws.amazon.com/lambda/latest/dg/chapter-layers.html).
+
+# Build an event-driven data pipeline
+
+This is probably the most important architectural concept to study next.
+
+If you haven't already done this with Nate, configure the bronze bucket to invoke your transformation Lambda whenever a new CSV is written.
+
+```text
+             Scheduled event
+                    │
+                    ▼
+             Ingestion Lambda
+                    │
+                    ▼
+              Bronze Bucket
+                    │
+             ObjectCreated
+                    │
+                    ▼
+           Transformation Lambda
+                    │
+                    ▼
+              Silver Bucket
+```
+
+The transformation runs when the upstream data arrives. You don't need to guess how long ingestion takes and schedule a second function accordingly.
+
+For this first exercise, I would use the filter you and Nate already wrote. Once the automatic handoff works, you can expand that function to validate dates and standardize interest rates before writing to silver. The gold calculation will give us a different problem to solve later. What happens when a calculation needs two files and only one has arrived?
+
+## Concepts to investigate
+
+- S3 event notifications
+- Lambda event payloads
+- Object key prefixes and suffixes
+- Resource-based Lambda permissions
+- Synchronous versus asynchronous invocation
+- Duplicate and out-of-order events
+- Preventing recursive Lambda invocations
+- Idempotency
+
+The last item is particularly important. S3 event notifications are designed for at-least-once delivery, so your transformation should safely handle receiving the same event more than once.
+
+An excellent exercise would be to manually upload a CSV to the bronze bucket and watch the downstream process execute automatically.
+
+See [S3 Event Notifications](https://docs.aws.amazon.com/AmazonS3/latest/userguide/EventNotifications.html) and [Using Lambda with S3](https://docs.aws.amazon.com/lambda/latest/dg/with-s3.html).
+
+# Learn how to monitor your pipeline
+
+Since you now have a scheduled Lambda, you have an immediate practical reason to study observability.
+
+I would start this in parallel with your layers research.
+
+## CloudWatch metrics
+
+Become familiar with these Lambda metrics.
+
+| Metric | Question it answers |
+|---|---|
+| `Invocations` | Did my function run? |
+| `Errors` | Did my function fail? |
+| `Duration` | How long did it take? |
+| `Throttles` | Was execution prevented by concurrency limits? |
+| `ConcurrentExecutions` | How many executions were running simultaneously? |
+
+## Application-level logging
+
+Yesterday's Lambda returned a useful summary containing the number of rows, bytes and S3 URI. I would extend that idea into structured application logs.
+
+Here's an example using yesterday's results.
+
+```json
+{
+  "series_id": "DGS10",
+  "rows": 16948,
+  "bytes": 268073,
+  "s3_key": "DGS10.csv",
+  "status": "success"
+}
+```
+
+Eventually, I'd also record the most recent observation date, download duration and upload duration.
+
+## Monitoring exercises
+
+- Locate the scheduled execution in CloudWatch Logs.
+- Create a CloudWatch dashboard for both Lambdas.
+- Create an alarm for Lambda errors.
+- Use Amazon SNS to receive an email when an alarm fires.
+- Investigate how to detect a missing scheduled execution.
+- Investigate how to detect stale or incomplete financial data.
+
+That last distinction matters for your particular application.
+
+**A successful Lambda execution does not necessarily mean you received fresh financial data.** FRED might return an unchanged dataset because of a holiday, publication delay or another upstream issue.
+
+This introduces the broader subject of data quality monitoring.
+
+See [Lambda CloudWatch metrics](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-metrics-types.html).
+
+# Study error handling, retries and idempotency
+
+Once two functions depend on one another, failures become more interesting.
+
+Consider these scenarios.
+
+| Failure scenario | Concept to investigate |
+|---|---|
+| FRED is temporarily unavailable | Retries and exponential backoff |
+| FRED API key is invalid | Exception handling and alerting |
+| Bronze bucket write fails | IAM and S3 error handling |
+| Transformation Lambda fails | Asynchronous retry behavior |
+| Same file is processed twice | Idempotency |
+| CSV schema changes | Data validation |
+| All retries are exhausted | Dead-letter queues and failure destinations |
+| Scheduled invocation never reaches Lambda | Scheduler retry policy and monitoring |
+
+I'd introduce **Amazon SQS** during this lesson. It provides a natural opportunity to learn about queues, message retention, buffering and dead-letter queues.
+
+Eventually, you might experiment with this architecture.
+
+```text
+Bronze Bucket → SQS Queue → Transformation Lambda → Silver Bucket
+                    │
+                    ▼
+             Dead-letter Queue
+```
+
+You could deliberately introduce a malformed CSV into a test pipeline and investigate how to recover from it.
+
+See [Lambda asynchronous error handling](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-error-handling.html) and [Using Lambda with SQS](https://docs.aws.amazon.com/lambda/latest/dg/with-sqs.html).
+
+# Give some thought to your data lake architecture
+
+This is an area where your FRED project could become especially educational.
+
+Yesterday's function writes to a fixed object key.
+
+```text
+s3://pritamdalal-data-lake-test/DGS10.csv
+```
+
+Each successful execution replaces the current object at that key. That is perfectly reasonable for the initial exercise, but it raises an interesting data engineering question.
+
+**Do you want to preserve the data as it was known on each historical download date?**
+
+For economic and financial research, this can be important because historical observations may be revised.
+
+You could experiment with a structure like the following, using illustrative bucket names.
+
+```text
+s3://my-bronze-bucket/
+└── fred/
+    └── series_id=DGS10/
+        ├── ingestion_date=2026-12-18/
+        │   └── data.csv
+        └── ingestion_date=2026-12-21/
+            └── data.csv
+
+s3://my-silver-bucket/
+└── fred/
+    ├── series_id=DGS10/
+    │   └── observations.parquet
+    └── series_id=DGS2/
+        └── observations.parquet
+
+s3://my-gold-bucket/
+└── interest-rates/
+    └── treasury-yields/
+        └── data.parquet
+```
+
+## Topics to investigate
+
+- S3 prefixes versus directories
+- Object versioning
+- Immutable raw data
+- Full snapshots versus incremental ingestion
+- Ingestion dates versus observation dates
+- S3 lifecycle policies
+- Partitioning strategies
+- CSV versus Apache Parquet
+- Bronze, silver and gold data layers
+
+## What belongs in each zone?
+
+| Zone | Purpose | FRED example |
+|---|---|---|
+| Bronze | Raw source data | FRED observations as received on each download date |
+| Silver | Cleaned and standardized data | Validated dates, numeric types and missing values |
+| Gold | Analysis-ready data | Yield spreads, moving averages and economic indicators |
+
+Imagine you download the full history of `DGS10` on Friday and again on Monday. Most of the observations appear in both files. In bronze, you'd want to keep both downloads. Yesterday's Python-generated CSV is a convenient starting point for this exercise. If you want an exact copy of what FRED returned, save the original response before converting it to CSV.
+
+In silver, you'd want to be able to ask for the 10-year yield on a particular date and get one answer for the chosen point in time. How would you handle an observation that changed between Friday's and Monday's downloads? For a historical backtest, which value would you have been able to use on Friday?
+
+In gold, you could combine those cleaned observations with a second series to answer a financial question. How much higher was the 10-year Treasury yield than the 2-year yield on that date?
+
+# Generalize your FRED ingestion Lambda
+
+Yesterday's function was designed specifically for `DGS10`. A natural next step is to make it reusable.
+
+Imagine invoking the same Lambda with different event payloads.
+
+```json
+{
+  "series_id": "DGS10"
+}
+```
+
+```json
+{
+  "series_id": "DGS2"
+}
+```
+
+You could gradually build a collection of economic time series.
+
+| FRED series | Description |
+|---|---|
+| `DGS10` | 10-year Treasury yield |
+| `DGS2` | 2-year Treasury yield |
+| `DGS3MO` | 3-month Treasury yield |
+| `DFF` | Effective federal funds rate |
+| `CPIAUCSL` | Consumer Price Index |
+| `UNRATE` | Unemployment rate |
+| `GDP` | Gross domestic product |
+
+This would provide an opportunity to study the following topics.
+
+- Lambda event input
+- Environment variables
+- Configuration management
+- Input validation
+- IAM permissions scoped to S3 prefixes
+- Multiple schedules targeting one Lambda
+- Functions that process different datasets at different frequencies
+
+Then you could write a gold-zone transformation that reads the two standardized series from silver, matches them by observation date and calculates the 10-year minus 2-year Treasury yield spread.
+
+That would give your data lake a meaningful analytical output.
+
+# Learn Infrastructure as Code
+
+Once you've built a couple of Lambdas, layers, buckets, roles, triggers and alarms, you will have enough infrastructure to appreciate the benefits of automating its deployment.
+
+Given your Python background, I'd investigate **AWS CDK using Python**, along with the underlying concepts of AWS CloudFormation.
+
+I'd also briefly compare AWS SAM, which is particularly relevant to serverless applications.
+
+| Technology | Learning objective |
+|---|---|
+| CloudFormation | Understand AWS declarative infrastructure management |
+| AWS SAM | Simplify serverless application deployment |
+| AWS CDK | Define AWS infrastructure using Python |
+| Terraform | Explore infrastructure management across providers |
+
+I would initially choose one of SAM or CDK for your project. My preference for your learning journey would be [AWS CDK](https://docs.aws.amazon.com/cdk/v2/guide/work-with-cdk-python.html).
+
+The eventual exercise would be to reproduce your entire data lake in a separate test environment from source-controlled code.
+
+# Graduate to Athena, Glue and Parquet
+
+This is where I think your project will become particularly rewarding.
+
+Imagine being able to open an AWS SQL query editor and run a query against your S3 data lake.
+
+```sql
+SELECT
+    observation_date,
+    dgs10,
+    dgs2,
+    dgs10 - dgs2 AS yield_spread
+FROM treasury_yields
+WHERE observation_date >= DATE '2020-01-01'
+ORDER BY observation_date;
+```
+
+You would be learning how to build a serverless analytical platform.
+
+| Technology | Role |
+|---|---|
+| S3 | Stores the data |
+| Apache Parquet | Provides efficient columnar storage |
+| AWS Glue Data Catalog | Stores table and schema metadata |
+| Amazon Athena | Executes SQL queries against S3 |
+| Lambda | Ingests and transforms data |
+| EventBridge Scheduler | Initiates scheduled processing |
+
+At that point, you could also explore connecting Python, Quarto and eventually visualization tools directly to your AWS analytical environment.
+
+# My suggested next five research sessions
+
+If I were organizing your next few sessions with Codex, I would structure them as follows.
+
+| Session | Research question | Deliverable |
+|---|---|---|
+| 1 | How do AWS Lambda layers work with Python? | A working dependency layer and lightweight Lambda deployment |
+| 2 | How can an S3 object upload automatically trigger a Lambda? | An automated bronze-to-silver pipeline |
+| 3 | How do I monitor a serverless data pipeline? | CloudWatch dashboard, structured logs and email alerts |
+| 4 | How do I recover from Lambda failures? | A tested failure and recovery mechanism |
+| 5 | How should I organize financial time-series data in S3? | A documented storage design for bronze, silver and gold |
+
+# What I would check tomorrow {.unnumbered}
+
+Tomorrow is Monday, December 21, 2026, so you have a natural opportunity to validate your weekday schedule.
+
+- Confirm that the schedule is enabled.
+- If using EventBridge Scheduler, verify that the time zone is `America/Chicago` so daylight saving time is handled automatically.
+- Check whether the flexible time window is enabled.
+- Look for the Lambda invocation around 4 p.m. CT.
+- Inspect the CloudWatch execution logs.
+- Verify the S3 object's `LastModified` timestamp.
+- Check the latest observation date in the CSV.
+- Confirm the downstream transformation if it is automatically triggered.
+
+See [EventBridge Scheduler schedule types and time zones](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html).
+
+---
+
+**My overarching recommendation** is to treat your FRED data lake as a continuing capstone project throughout your AWS studies. You have a sufficiently simple application to understand every component, yet enough room to explore many of the architectural problems that professional data engineers encounter.
+
+I'd start today with **Lambda layers**, monitor your first scheduled execution tomorrow, and then move on to event-driven processing and observability.
+
+I would hold off on introducing more complex services such as Step Functions, Glue ETL jobs, EMR and Redshift until you have a concrete reason to use them. You have plenty of valuable material to explore with the services you're already using.
