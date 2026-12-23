@@ -7,8 +7,10 @@ book:
   date: "12/17/2026"
   chapters:
     - index.qmd
-    - chapters/introduction.qmd
-    - chapters/summary.qmd
+    - chapters/cloudshell/20261219-uv-cloudshell-cheatsheet.qmd
+    - chapters/lambda/20261219-lab-first-lambda-function.qmd
+    - chapters/lambda/20261220-lambda-layers.qmd
+    - chapters/lambda/20261222-lab-lambda-layer-deployment.qmd
     - references/references.qmd
 
 bibliography: references/references.bib

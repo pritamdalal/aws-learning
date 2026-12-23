@@ -1,0 +1,617 @@
+---
+execute:
+  enabled: false
+---
+
+# Lambda Layers
+
+::: {.callout-note title="Research question"}
+Review the 20261220 study plan. Your recommendation for session 1 was a further study of Lambda layers. Let's proceed to study this topic a bit more. Let's begin with some background reading and if it makes sense we can graduate to some kind of practical lab.
+:::
+
+I've reviewed your December 20 study plan and your [December 19 research on building the FRED Lambda](20261219-lab-first-aws-lambda-function.qmd).
+
+I think Lambda layers are an excellent topic to study at this point. You've already experienced the problem they are designed to solve. That gives us a useful starting point for understanding them.
+
+I suggest we divide this session into four parts.
+
+| Part | Topic | Objective |
+|---|---|---|
+| 1 | Background and motivation | Understand why layers exist |
+| 2 | Architecture and mechanics | Understand how layers work internally |
+| 3 | Design considerations | Understand when to use them |
+| 4 | Practical lab | Build, publish, attach and test a Python layer |
+
+Let's begin with the background reading.
+
+## Why do Lambda layers exist?
+
+Think back to your experience building the FRED ingestion Lambda.
+
+Your actual Python application was relatively small. Much of the complexity involved getting the Python dependencies packaged correctly for the Lambda execution environment.
+
+Your deployment package looked conceptually like this.
+
+```text
+lambda_function.zip
+├── lambda_function.py
+├── fredapi/
+├── pandas/
+├── numpy/
+├── numpy.libs/
+├── dateutil/
+├── six.py
+└── Other dependencies
+```
+
+There are two fundamentally different categories of software in this ZIP file.
+
+| Application code | Dependencies |
+|---|---|
+| Your Python code | Third-party libraries |
+| Contains business logic | Provides reusable functionality |
+| Changes frequently | Typically changes less frequently |
+| Specific to your application | Potentially shared across applications |
+
+Consider what happens when you decide to change the FRED series being downloaded, modify the CSV filename or add a logging statement.
+
+With a traditional self-contained deployment package, you may find yourself rebuilding and uploading all those dependencies just to deploy a few lines of changed Python.
+
+Now imagine maintaining ten Lambda functions that all use pandas and NumPy.
+
+You have a dependency management problem.
+
+**Lambda layers allow you to package, deploy and version dependencies independently of your application code.**
+
+## What exactly is a Lambda layer?
+
+A Lambda layer is a ZIP archive containing additional files that AWS makes available to a Lambda function in its execution environment.
+
+A layer can contain several kinds of resources.
+
+- Python libraries such as pandas, NumPy and fredapi
+- Your own reusable Python modules
+- Compiled binaries and shared libraries
+- Configuration files and other static resources
+- Custom runtimes
+- Lambda extensions
+
+A layer is an independently managed AWS resource. You can create it, publish versions of it, grant access to it and associate it with multiple Lambda functions.
+
+AWS provides a useful introduction in [Managing Lambda dependencies with layers](https://docs.aws.amazon.com/lambda/latest/dg/chapter-layers.html).
+
+### Before using layers
+
+Imagine that both your ingestion and transformation functions use pandas and NumPy.
+
+```text
+        Ingestion Lambda              Transformation Lambda
+       ┌──────────────────┐          ┌──────────────────┐
+       │lambda_function.py│          │lambda_function.py│
+       ├──────────────────┤          ├──────────────────┤
+       │ fredapi          │          │ pandas           │
+       │ pandas           │          │ numpy            │
+       │ numpy            │          │ Other libraries  │
+       │ Other libraries  │          │                  │
+       └──────────────────┘          └──────────────────┘
+```
+
+Each deployment package contains its own copy of the dependencies.
+
+### After introducing a layer
+
+We could reorganize the deployment as follows.
+
+```text
+       Ingestion Lambda              Transformation Lambda
+      ┌──────────────────┐          ┌──────────────────┐
+      │lambda_function.py│          │lambda_function.py│
+      │fredapi           │          │                  │
+      └─────────┬────────┘          └────────┬─────────┘
+                │                            │
+                └─────────────┬──────────────┘
+                              │
+                   ┌──────────▼──────────┐
+                   │    Lambda Layer     │
+                   ├─────────────────────┤
+                   │ pandas              │
+                   │ numpy               │
+                   │ Other dependencies  │
+                   └─────────────────────┘
+```
+
+Both functions reference the same published layer version.
+
+We could now modify and deploy either function's application code without rebuilding pandas and NumPy.
+
+There is an important subtlety here. The two functions share a dependency distribution, but they continue to have separate execution environments. They do not share Python processes, memory or global variables.
+
+## How does a Lambda layer actually work?
+
+This is where I think the topic becomes particularly interesting.
+
+When AWS prepares a Lambda execution environment, it makes your function's deployment package and its associated layers available in different locations on the filesystem.
+
+For a Python Lambda, a simplified view of the execution environment is as follows.
+
+```text
+/
+├── var/
+│   ├── task/
+│   │   └── lambda_function.py
+│   │
+│   ├── runtime/
+│   │   └── AWS runtime components
+│   │
+│   └── lang/
+│       └── Python runtime and libraries
+│
+├── opt/
+│   └── python/
+│       ├── pandas/
+│       ├── numpy/
+│       ├── fredapi/
+│       └── Other dependencies
+│
+└── tmp/
+    └── Temporary working files
+```
+
+There are three directories worth remembering.
+
+| Directory | Purpose |
+|---|---|
+| `/var/task` | Your function deployment package |
+| `/opt` | Contents of attached Lambda layers |
+| `/tmp` | Writable temporary storage |
+
+AWS extracts the contents of the layers into `/opt` when preparing the execution environment.
+
+This explains why the internal directory structure of a layer ZIP file matters.
+
+See [Packaging your layer content](https://docs.aws.amazon.com/lambda/latest/dg/packaging-layers.html).
+
+### Why does the ZIP file need a `python/` directory?
+
+Suppose we create a layer called `fred-dependencies.zip`.
+
+Its contents should look like this.
+
+```text
+fred-dependencies.zip
+└── python/
+    ├── fredapi/
+    ├── pandas/
+    ├── numpy/
+    ├── numpy.libs/
+    └── Other dependencies
+```
+
+When AWS extracts this archive into `/opt`, the result is the following.
+
+```text
+/opt/python/fredapi/
+/opt/python/pandas/
+/opt/python/numpy/
+/opt/python/numpy.libs/
+```
+
+The Python Lambda runtime is configured to search `/opt/python` for importable packages. It also supports the conventional version-specific `site-packages` directory structure.
+
+Consequently, your existing Python application can continue doing this.
+
+```python
+import pandas as pd
+import numpy as np
+from fredapi import Fred
+```
+
+You don't need to tell Python that these libraries came from a Lambda layer.
+
+**Your application code can remain completely unchanged.**
+
+AWS documents the packaging requirements in [Working with Python Lambda layers](https://docs.aws.amazon.com/lambda/latest/dg/python-layers.html).
+
+### How does Python know where to look?
+
+This is an opportunity to connect Lambda with something you may already be familiar with from Python development.
+
+Python maintains a list of directories that it searches when resolving imports.
+
+You can inspect this list using the following code.
+
+```python
+import sys
+
+for path in sys.path:
+    print(path)
+```
+
+Within Lambda, the effective dependency search precedence is approximately as follows.
+
+| Priority | Location | Source |
+|---|---|---|
+| 1 | `/var/task` | Function deployment package |
+| 2 | `/opt/python/lib/python3.14/site-packages` and `/opt/python` | Lambda layers |
+| 3 | Runtime library directories | AWS-provided libraries |
+
+The precise runtime paths depend on the Python version.
+
+This has some very important implications.
+
+Suppose you have the following hypothetical deployment.
+
+| Location | Installed pandas version |
+|---|---|
+| Function ZIP | 2.2.3 |
+| Lambda layer | 3.0.0 |
+
+Which version will Python import?
+
+**Version 2.2.3**, because the function deployment package takes precedence.
+
+This is a potential source of difficult-to-diagnose dependency problems.
+
+Similarly, a library supplied by a layer can take precedence over a library supplied by the AWS runtime. This is particularly relevant when working with Boto3 and its dependencies.
+
+I recommend reading the **Dependency search path and runtime-included libraries** section of [AWS's Python deployment package documentation](https://docs.aws.amazon.com/lambda/latest/dg/python-package.html).
+
+## Lambda layers are versioned resources
+
+This is another important concept to understand before we start building anything.
+
+Suppose we create a Lambda layer named `fred-python-dependencies`.
+
+When we first publish the layer, AWS assigns it a version number.
+
+Its Amazon Resource Name (ARN) might look like this illustrative example.
+
+```text
+arn:aws:lambda:us-east-1:123456789012:layer:fred-python-dependencies:1
+```
+
+Let's break that down.
+
+| Component | Meaning |
+|---|---|
+| `arn` | Amazon Resource Name |
+| `aws` | AWS partition |
+| `lambda` | AWS service |
+| `us-east-1` | AWS Region |
+| `123456789012` | AWS account ID |
+| `layer` | Resource type |
+| `fred-python-dependencies` | Layer name |
+| `1` | Layer version |
+
+Every time we publish new content under this layer name, AWS creates another immutable version.
+
+```text
+fred-python-dependencies
+│
+├── Version 1
+│   ├── pandas
+│   ├── numpy
+│   └── fredapi
+│
+├── Version 2
+│   ├── Updated pandas
+│   ├── Updated numpy
+│   └── fredapi
+│
+└── Version 3
+    ├── Updated pandas
+    ├── Updated numpy
+    ├── fredapi
+    └── Additional library
+```
+
+### What happens when we publish a new version?
+
+Suppose both of your Lambda functions are using version 1.
+
+```text
+Ingestion Lambda ──────────► Layer v1
+
+Transformation Lambda ─────► Layer v1
+```
+
+You publish version 2.
+
+What happens to your existing functions?
+
+**Nothing changes automatically.**
+
+Lambda functions reference specific layer versions. You must explicitly update a function's configuration to reference a newer version.
+
+That allows us to do something like this.
+
+```text
+Ingestion Lambda ──────────► Layer v2
+
+Transformation Lambda ─────► Layer v1
+```
+
+We could test the ingestion function with the new dependencies before upgrading the transformation function.
+
+If we encounter a problem, we can point the ingestion function back to version 1, provided that version is still available.
+
+This provides controlled upgrades, reproducibility and a straightforward rollback mechanism.
+
+See [Adding layers to functions](https://docs.aws.amazon.com/lambda/latest/dg/adding-layers.html).
+
+## How do Lambda layers relate to our existing uv environment?
+
+This is particularly relevant given what we encountered on December 19.
+
+Your project had the following environment differences at the time.
+
+| Characteristic | Local development | AWS Lambda |
+|---|---|---|
+| Operating system | Ubuntu 26.04 | Amazon Linux 2023 |
+| Python | 3.15.2 | 3.14 |
+| Architecture | x86_64 | x86_64 |
+| Dependency management | uv | Prepackaged dependencies |
+
+Introducing layers does not eliminate the compatibility issues we encountered when building your original deployment package.
+
+In particular, pandas and NumPy contain compiled components.
+
+We still need to ensure compatibility with the target Lambda environment across three dimensions.
+
+- Python interpreter version and binary interface
+- Linux operating system and system libraries
+- Processor architecture (`x86_64` or `arm64`)
+
+What changes is where we install the dependencies during packaging.
+
+### Traditional deployment {.unnumbered}
+
+```text
+staging/
+├── lambda_function.py
+├── pandas/
+├── numpy/
+└── fredapi/
+```
+
+### Layer-based deployment {.unnumbered}
+
+```text
+function-staging/
+└── lambda_function.py
+
+layer-staging/
+└── python/
+    ├── pandas/
+    ├── numpy/
+    └── fredapi/
+```
+
+We can continue using uv to manage our development environment and prepare Lambda-compatible dependencies in a separate staging directory.
+
+There is no need to abandon our existing project structure or create a separate development project for every layer.
+
+## Limitations and trade-offs
+
+Before adopting layers, we should understand what they do and what limitations remain.
+
+### Deployment size limits
+
+AWS imposes the following quotas on ZIP-based Lambda deployments.
+
+| Resource | Limit |
+|---|---:|
+| Layers attached to a function | 5 |
+| Direct ZIP upload | 50 MB compressed |
+| Combined uncompressed function and layers | 250 MB |
+| Regional storage for uploaded functions and layers | 75 GB by default |
+| Container image deployment | 10 GB uncompressed |
+
+Larger ZIP uploads can be staged through S3, subject to the uncompressed limit.
+
+Source — [AWS Lambda quotas](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html).
+
+Consider this hypothetical example.
+
+| Component | Uncompressed size |
+|---|---:|
+| Application code | 1 MB |
+| Layer containing pandas and NumPy | 120 MB |
+| Layer containing PyArrow | 100 MB |
+| Other dependencies | 35 MB |
+| **Total** | **256 MB** |
+
+This deployment would exceed the ZIP-based Lambda limit even though the application itself is only 1 MB.
+
+Moving dependencies into layers does not circumvent the combined deployment size limit.
+
+This may become relevant when we graduate to Parquet and PyArrow later in your data lake project.
+
+### Cold starts
+
+You have already studied cold and warm Lambda invocations.
+
+An interesting question is whether moving pandas and NumPy into a layer improves cold-start performance.
+
+The answer is **not necessarily**.
+
+Python still has to initialize and import those libraries. Lambda must also make the layer contents available in the execution environment.
+
+There are several different measurements we should distinguish.
+
+| Measurement | Expected effect of layers |
+|---|---|
+| Application ZIP size | Substantial reduction |
+| Upload time for application changes | Likely reduction |
+| Dependency build frequency | Likely reduction |
+| Combined uncompressed size | Approximately unchanged |
+| Python import time | May remain similar |
+| Cold-start duration | Requires measurement |
+| Warm invocation duration | Likely similar for identical code |
+
+This is something we can investigate experimentally using CloudWatch logs.
+
+### Pricing
+
+There is no separate Lambda layer attachment or invocation fee in the standard Lambda pricing model.
+
+Your principal Lambda charges remain dependent on requests, allocated memory, billed duration and any applicable additional features.
+
+A layer could indirectly affect costs if it changes initialization time or execution characteristics.
+
+See [AWS Lambda pricing](https://aws.amazon.com/lambda/pricing/).
+
+### Maintenance responsibilities
+
+Layers introduce another resource that we must maintain.
+
+For example, if we introduce a new version of pandas to address a bug, we may need to perform the following steps.
+
+1. Build a new dependency archive.
+2. Publish a new layer version.
+3. Test the new version.
+4. Update each consuming Lambda function.
+5. Retain older versions where rollback is required.
+6. Eventually remove unused versions.
+
+This is why using layers involves an architectural decision.
+
+## When should we use layers?
+
+We now have three principal ways to distribute Python application dependencies in Lambda.
+
+| Characteristic | Self-contained ZIP | ZIP with layers | Container image |
+|---|---|---|---|
+| Initial simplicity | High | Moderate | Lower |
+| Dependency reuse across functions | Limited | Excellent | Possible through shared image builds |
+| Independent dependency deployment | No | Yes | Requires image rebuild |
+| Maximum uncompressed size | 250 MB | 250 MB combined | 10 GB |
+| Control over operating system libraries | Limited | Moderate | Extensive |
+| Lambda layer attachment | Supported | Supported | Unsupported |
+| Typical use | Small independent functions | Shared dependency sets | Large or specialized environments |
+
+For your current FRED project, I would investigate the following three possible designs.
+
+### Design A — A single dependency layer {.unnumbered}
+
+```text
+fred-dependencies
+├── pandas
+├── numpy
+├── fredapi
+└── Other dependencies
+```
+
+This is the simplest starting point for our lab. It closely resembles your existing deployment package.
+
+### Design B — A shared data science layer {.unnumbered}
+
+```text
+python-data-science
+├── pandas
+├── numpy
+└── Supporting dependencies
+```
+
+Your ingestion function would package fredapi separately, and both functions could use the shared layer.
+
+This is probably the design I would consider for your evolving data lake, assuming both functions genuinely need those libraries.
+
+### Design C — Shared application utilities {.unnumbered}
+
+As your data lake grows, you may find yourself repeatedly writing similar Python code.
+
+```text
+data-lake-utilities
+└── python/
+    └── lake_utils/
+        ├── __init__.py
+        ├── s3_helpers.py
+        ├── logging_helpers.py
+        ├── date_helpers.py
+        └── validation.py
+```
+
+Your Lambda functions could then use your own reusable libraries.
+
+```python
+from lake_utils.s3_helpers import write_csv
+from lake_utils.validation import validate_series
+```
+
+This is an interesting longer-term application of Lambda layers because it introduces software engineering concepts around maintaining shared internal libraries.
+
+## Recommended background reading
+
+I would spend approximately 25–30 minutes on the following AWS documentation, in this order.
+
+| Order | Reading | Focus | Time |
+|---|---|---|---:|
+| 1 | [Managing Lambda dependencies with layers](https://docs.aws.amazon.com/lambda/latest/dg/chapter-layers.html) | Motivation, concepts and architecture | 5 min |
+| 2 | [Working with Python Lambda layers](https://docs.aws.amazon.com/lambda/latest/dg/python-layers.html) | Directory structure and Python packaging | 10 min |
+| 3 | [Packaging your layer content](https://docs.aws.amazon.com/lambda/latest/dg/packaging-layers.html) | Execution environment and extraction paths | 5 min |
+| 4 | [Adding layers to functions](https://docs.aws.amazon.com/lambda/latest/dg/adding-layers.html) | Layer versions, ordering and attachment | 5 min |
+| 5 | [Python deployment packages](https://docs.aws.amazon.com/lambda/latest/dg/python-package.html) | Dependency search precedence | 5 min |
+
+Pay particular attention to the second article. It is the most directly relevant to your current project.
+
+Don't worry about following the `pip` commands in the AWS examples just yet. We can adapt those instructions to our uv workflow during the lab.
+
+## Proposed practical lab
+
+I think a practical lab is absolutely worthwhile here. We have an unusually good opportunity to conduct a controlled experiment because you already have a working Lambda function.
+
+**Lab objective — Refactor the existing FRED ingestion Lambda to use a separately deployed Python dependency layer.**
+
+I would structure the lab into six exercises.
+
+| Exercise | Activity | Learning objective |
+|---|---|---|
+| 1 | Inspect the existing deployment package | Establish a baseline |
+| 2 | Build a dependency layer locally using uv | Understand packaging |
+| 3 | Publish the layer using the AWS CLI | Understand layer resources and ARNs |
+| 4 | Attach the layer to a test Lambda | Understand configuration and imports |
+| 5 | Invoke and compare the two functions | Verify correctness and performance |
+| 6 | Publish a second layer version and roll back | Understand version management |
+
+During the lab, I would also include a small diagnostic function that reports where Python actually finds each library.
+
+```python
+import sys
+import pandas as pd
+import numpy as np
+import fredapi
+
+
+def lambda_handler(event, context):
+    return {
+        "python_version": sys.version,
+        "pandas_version": pd.__version__,
+        "pandas_location": pd.__file__,
+        "numpy_version": np.__version__,
+        "numpy_location": np.__file__,
+        "fredapi_location": fredapi.__file__,
+        "search_path": sys.path,
+    }
+```
+
+This would allow us to observe the difference between imports from `/var/task` and `/opt/python` directly.
+
+We would preserve your scheduled Lambda as the baseline and use an isolated test function and S3 output location for the experiment.
+
+## Questions to think about before the lab
+
+As you work through the background reading, consider these questions.
+
+1. Is a Lambda layer conceptually similar to a Python virtual environment? Where does that analogy break down?
+2. If two Lambda functions reference the same layer, do they share the same physical memory?
+3. Why must a Python layer contain a top-level `python/` directory when using the standard layout?
+4. What happens if the function ZIP and its layer contain different versions of NumPy?
+5. Why doesn't publishing a new layer version automatically update every consuming function?
+6. Could we use five separate layers to deploy 500 MB of Python dependencies?
+7. Would we expect moving pandas into a layer to reduce the memory consumed by the running function?
+8. Should fredapi and pandas belong in the same layer if only one of our functions requires fredapi?
+
+The last question is particularly interesting because it takes us beyond learning how an AWS service works and into making architectural decisions.
+
+**My recommendation is that we work through any questions you have about the background material first, then proceed to the practical lab using your existing FRED deployment as our starting point.**
