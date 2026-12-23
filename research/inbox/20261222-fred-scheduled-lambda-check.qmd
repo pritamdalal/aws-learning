@@ -1,0 +1,119 @@
+---
+title: "Is the weekday FRED download running?"
+date: 2026-12-22
+date-format: long
+format:
+  html:
+    embed-resources: true
+    toc: false
+    theme: cosmo
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        <style>
+        #title-block-header {border-top: 5px solid #087568; padding-top: 1.25rem}
+        h1.title {font-size: 2rem; color: #143550; letter-spacing: -.03em}
+        .finding {background: #eaf7f3; padding: 1rem 1.25rem; border-left: 4px solid #087568}
+        .finding p {margin: 0}
+        td:first-child {font-weight: 600; color: #143550}
+        summary {cursor: pointer; color: #06685f; font-weight: 600; padding: .6rem 0}
+        </style>
+---
+
+::: {.finding}
+**Yes.** The DGS10 download function started within the scheduled minute on both weekdays we checked. The CSV in S3 was updated 12 seconds after Tuesday’s run began.
+:::
+
+| Check | Result for December 21–22, 2026 |
+|:---|:---|
+| Schedule | Enabled for 4 PM Monday through Friday, Chicago time. The target matches the download function. |
+| Lambda starts | Monday at 4:00:36 PM and Tuesday at 4:00:35 PM, Chicago time. |
+| Execution health | 2 invocations, 0 errors, 0 throttles. |
+| S3 file | DGS10.csv was last updated Tuesday at 4:00:47 PM, Chicago time. File size was 268,105 bytes. |
+
+We checked the latest file’s timestamp and size. The CSV contents and Monday’s file version remain unverified.
+
+<details>
+<summary>View the Bash commands and captured AWS results</summary>
+
+The outputs below are a snapshot. Rendering this report makes no AWS calls. To repeat the checks in Bash, set `AWS_REGION`, `SCHEDULE`, `FUNCTION` and `BUCKET` privately. The commands use AWS CLI v2, jq and GNU date. Times below are UTC, six hours ahead of Chicago on these dates. The S3 command always returns the latest file metadata.
+
+### EventBridge schedule
+
+```bash
+aws scheduler get-schedule --name "$SCHEDULE" --group-name default \
+  --query '[State,ScheduleExpression,ScheduleExpressionTimezone,FlexibleTimeWindow.Mode,Target.Arn]' \
+  --output json |
+jq -r --arg fn "$FUNCTION" '
+  "State: \(.[0])",
+  "Schedule: \(.[1]) in \(.[2])",
+  "Flexible window: \(.[3])",
+  "Lambda target matches: \(.[4] | endswith(":function:" + $fn))"'
+```
+
+**Output**
+
+```text
+State: ENABLED
+Schedule: cron(0 16 ? * MON-FRI *) in America/Chicago
+Flexible window: OFF
+Lambda target matches: true
+```
+
+### CloudWatch start times
+
+```bash
+aws logs filter-log-events --log-group-name "/aws/lambda/$FUNCTION" \
+  --start-time "$(date -ud '2026-12-21' +%s000)" \
+  --end-time "$(date -ud '2026-12-23' +%s000)" \
+  --filter-pattern '"START RequestId:"' \
+  --query 'events[].timestamp' --output json |
+jq -r 'sort[] | . / 1000 | floor | strftime("%F %T UTC")'
+```
+
+**Output**
+
+```text
+2026-12-21 22:00:36 UTC
+2026-12-22 22:00:35 UTC
+```
+
+### Lambda totals
+
+```bash
+for metric in Invocations Errors Throttles; do
+  aws cloudwatch get-metric-statistics --namespace AWS/Lambda \
+    --metric-name "$metric" --dimensions Name=FunctionName,Value="$FUNCTION" \
+    --start-time 2026-12-21T00:00:00Z --end-time 2026-12-23T00:00:00Z \
+    --period 86400 --statistics Sum --output json |
+  jq -r '"\(.Label): \([.Datapoints[].Sum] | add // "no data")"'
+done
+```
+
+**Output**
+
+```text
+Invocations: 2
+Errors: 0
+Throttles: 0
+```
+
+### S3 file metadata
+
+```bash
+aws s3api head-object --bucket "$BUCKET" --key DGS10.csv \
+  --query '{Updated:LastModified,Bytes:ContentLength}' --output json
+```
+
+**Output**
+
+```text
+{
+    "Updated": "2026-12-22T22:00:47+00:00",
+    "Bytes": 268105
+}
+```
+
+</details>
+
+[EventBridge timing](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html) · [CloudWatch logs](https://docs.aws.amazon.com/cli/latest/reference/logs/filter-log-events.html) · [Lambda metrics](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-metrics-types.html) · [S3 metadata](https://docs.aws.amazon.com/cli/latest/reference/s3api/head-object.html)

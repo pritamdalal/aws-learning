@@ -1,0 +1,795 @@
+---
+title: "Building My First AWS Lambda Layer — Packaging, Deploying and Rolling Back the FRED Dependencies"
+date: "2026-12-22"
+date-title: "Research date"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    code-copy: true
+    code-overflow: wrap
+execute:
+  enabled: false
+---
+
+# Introduction and learning objectives
+
+**Question.** Can I take the Python libraries out of my FRED Lambda deployment package, publish them as a layer and change the layer version without uploading the application again? How can I tell which copy of a library Python actually used?
+
+**Answer.** We deployed a **1,232-byte function ZIP** containing one Python file. A separate layer supplied fredapi, pandas, NumPy and their supporting packages. The function downloaded **16,950 observations** and reported a successful write of **268,105 bytes** to `s3://pritamdalal-data-lake-test/layer-test/DGS10.csv`. We then moved fredapi within a second layer version. Python reported the new location only after we changed the function configuration. Rolling back restored the original path.
+
+```{mermaid}
+flowchart LR
+  A[Weekday schedule] --> B[Original function]
+  B -->|PutObject| C[DGS10.csv]
+  D[Console test] --> E[Test function]
+  L[Python layer v1] -->|Supplies libraries| E
+  E -->|PutObject| F[layer-test/DGS10.csv]
+  B --> G[Parameter Store]
+  E --> G
+  B --> H[FRED]
+  E --> H
+```
+
+On December 22 we worked through the practical lab proposed in [AWS Lambda layers](20261220-aws-lambda-layers-for-python-and-fred.qmd). We used Ubuntu on x86_64, Bash, uv 0.13.12, Python 3.14.10, the file explorer and the AWS Management Console. We already had a bucket, a FRED API key stored as an SSM SecureString and a working scheduled Lambda in `us-east-1`. The deploying identity needs permission to publish and attach layers, manage the test function and its role, and pass that role to Lambda.
+
+Start in the project root. After changing to the exercise directory, run all subsequent shell examples there. The code blocks document the experiment and do not execute during rendering.
+
+::: {.callout-warning}
+The original function runs at 4 PM Chicago time on weekdays. Leave its code, role, schedule and root-level CSV alone. Each manual test of the new function downloads the full series and writes the same test key. With bucket versioning enabled, each write creates another object version.
+:::
+
+# Inspecting the original deployment
+
+In [our first Lambda exercise](20261219-building-first-aws-lambda-function-with-python-fred-and-s3.qmd) we packaged the handler and all five third-party distributions together. [DGS10](https://fred.stlouisfed.org/series/DGS10) is the 10-year Treasury constant maturity rate, expressed as a percentage. Changing the destination of its CSV takes one line of Python. Why upload pandas again for that change?
+
+After organizing the examples by date, we found the original code and staging directory here.
+
+```bash
+original=examples/lambda/20261219-fred-download-lambda
+wc -c "$original/download_fred_lambda_function.py"
+du -sh "$original/build/lambda-deployment-package"
+grep -hE '^(Name|Version):' "$original"/build/lambda-deployment-package/*.dist-info/METADATA
+```
+
+The handler occupied 2,081 bytes. The staging directory used 102 MiB on disk. The first December 19 build produced a ZIP of approximately 28 MiB. These are different measurements. `wc -c` counts file bytes, `du` reports allocated disk space and the ZIP size includes compression and archive metadata.
+
+## Choosing what belongs in the layer
+
+We could share just pandas and NumPy across several functions and leave fredapi with the ingestion code. We put all five distributions in one layer for this exercise. That left a single application file and gave us a simple way to check for accidental copies of libraries in the function ZIP.
+
+| Component | Original ZIP | New deployment |
+|---|---|---|
+| `download_fred_lambda_function.py` | Archive root | Function ZIP root |
+| fredapi, pandas, NumPy | Archive root | Layer under `python/` |
+| python-dateutil, tzdata, native libraries | Archive root | Same layer |
+| boto3 | Supplied by Lambda | Supplied by Lambda |
+
+We matched the original Python runtime, architecture, memory and timeout. We chose a separate test function so that a packaging mistake could not interrupt the weekday download.
+
+# Preparing the local workspace
+
+```bash
+mkdir -p examples/lambda/20261222-fred-download-layer/build/fred-layer/python
+cd examples/lambda/20261222-fred-download-layer
+pwd
+ls -la build/fred-layer/python/
+git check-ignore -v build/fred-layer/python/
+```
+
+The existing `build/` rule in the root `.gitignore` matched this nested directory. We kept the application source and dependency specification outside it. The following tree shows the completed exercise.
+
+```text
+20261222-fred-download-layer/
+├── download_fred_lambda_function.py
+├── requirements.txt
+└── build/
+    ├── fred-layer/
+    │   └── python/
+    ├── fred-layer-v2/
+    │   └── python/
+    ├── fred-python-dependencies.zip
+    ├── fred-python-dependencies-v2.zip
+    └── fred-download-layer-test.zip
+```
+
+## Pinning the dependencies
+
+Our shared development environment used Python 3.15. The Lambda runtime used Python 3.14. We left the project's `pyproject.toml`, `uv.lock` and virtual environment alone and recorded the versions from the original deployment in `requirements.txt`.
+
+```text
+fredapi==0.5.2
+numpy==2.5.5
+pandas==3.1.2
+python-dateutil==4.0.0
+tzdata==2026.6
+```
+
+On December 19 we requested fredapi and pandas directly. The installer resolved the remaining packages as dependencies of the requested libraries. Pinning all five with `==` held their versions constant during the experiment. The pins alone do not select the correct operating system or processor architecture.
+
+## Installing compatible wheels with uv
+
+Start with an empty `build/fred-layer/python/` directory.
+
+```bash
+uv pip install \
+    --target build/fred-layer/python \
+    --python 3.14 \
+    --python-platform x86_64-manylinux_2_28 \
+    --only-binary :all: \
+    --requirements requirements.txt
+
+ls -la build/fred-layer/python/
+du -sh build/fred-layer/python/
+du -sh build/fred-layer/python/* | sort -hr
+```
+
+| Argument | Why we supplied it |
+|---|---|
+| `--target` | Put the installed files in the directory we intend to compress. |
+| `--python 3.14` | Select the interpreter matching Lambda's Python minor version. |
+| `--python-platform` | Select wheels compatible with our x86_64 Linux target. |
+| `--only-binary :all:` | Require prebuilt distributions called wheels. Fail if a compatible wheel is unavailable. |
+| `--requirements` | Read the five exact versions from the exercise file. |
+
+| Staged component | Observed disk usage |
+|---|---:|
+| pandas | 46 MiB |
+| numpy | 30 MiB |
+| numpy.libs | 23 MiB |
+| tzdata | 2.7 MiB |
+| dateutil | 368 KiB |
+| fredapi | 32 KiB |
+
+Pandas, NumPy and NumPy's shared libraries accounted for about 97% of the 102 MiB total. The library that gave us the FRED client occupied just 32 KiB. We kept `numpy.libs` because compiled NumPy extensions depend on the shared libraries it contains.
+
+# Inspecting the installed Python packages
+
+## Package metadata and wheel compatibility
+
+Why do we have both `pandas/` and `pandas-3.1.2.dist-info/`? The first contains the importable package. The second describes the installed distribution. Its `METADATA` file records the name, version and declared dependencies. `RECORD` inventories installed files. `WHEEL` describes the distribution format and compatibility.
+
+```bash
+cd build/fred-layer/python
+head -20 pandas-3.1.2.dist-info/METADATA
+grep '^Requires-Dist:' pandas-3.1.2.dist-info/METADATA | head -15
+cat pandas-3.1.2.dist-info/WHEEL
+cat fredapi-0.5.2.dist-info/WHEEL
+cd ../../..
+```
+
+The two wheel files gave us a concrete explanation for the platform flags.
+
+```text
+pandas
+Root-Is-Purelib: false
+Tag: cp314-cp314-manylinux_2_24_x86_64
+Tag: cp314-cp314-manylinux_2_28_x86_64
+
+fredapi
+Root-Is-Purelib: true
+Tag: py3-none-any
+```
+
+The first `cp314` identifies CPython 3.14. The second identifies its application binary interface, the conventions compiled extensions use to interact with the interpreter. The two platform tags describe compatible Linux baselines for the same wheel. The `2_28` tag refers to version 2.28 of the GNU C Library. The fredapi wheel contains pure Python code, but importing it still brings in pandas and its compiled dependencies.
+
+## How Python finds a module
+
+We first printed the default module search path. We then added the staging directory for one invocation.
+
+```bash
+python3.14 -B -c 'import sys; print(*sys.path, sep="\n")'
+PYTHONPATH=build/fred-layer/python \
+    python3.14 -B -c 'import sys; print(*sys.path, sep="\n")'
+```
+
+The blank first line represented the empty string, which in this invocation lets Python search the current directory. The second command added our staging directory ahead of the standard library paths. The assignment applied only to that command.
+
+Could the imports still succeed if we removed the usual current-directory and installed site-package search entries?
+
+```bash
+PYTHONPATH=build/fred-layer/python python3.14 -B -S -P -c '
+import sys
+import fredapi, numpy, pandas, dateutil, tzdata
+
+print(sys.version)
+for module in (fredapi, numpy, pandas, dateutil, tzdata):
+    print(module.__name__, module.__file__)
+'
+```
+
+`-B` avoided writing bytecode caches, `-S` skipped automatic initialization of the site module and `-P` suppressed the initial current-directory entry. We deliberately kept `PYTHONPATH` active. All five imports resolved inside the staging directory. The following paths are relative to the exercise directory.
+
+```text
+fredapi   build/fred-layer/python/fredapi/__init__.py
+numpy     build/fred-layer/python/numpy/__init__.py
+pandas    build/fred-layer/python/pandas/__init__.py
+dateutil  build/fred-layer/python/dateutil/__init__.py
+tzdata    build/fred-layer/python/tzdata/__init__.py
+```
+
+This established that the staged packages loaded together on our local Python 3.14.10 installation. We still needed to test them on Lambda's Amazon Linux runtime.
+
+# Building and publishing the first layer
+
+## Choosing the archive root
+
+In the file explorer we removed uv's empty `.lock` file after installation, selected the `python` directory inside `build/fred-layer/` and compressed it. We moved the resulting `fred-python-dependencies.zip` into `build/`. The shell equivalent below excludes the lock file. Use a fresh archive name when rebuilding because `zip` can retain old entries when updating an existing archive.
+
+```bash
+(
+    cd build/fred-layer || exit 1
+    zip -rq ../fred-python-dependencies.zip python/ \
+        -x 'python/.lock' '*/__pycache__/*' '*.pyc'
+)
+layer=build/fred-python-dependencies.zip
+unzip -tq "$layer"
+unzip -Z1 "$layer" | cut -d/ -f1 | sort -u
+unzip -l "$layer" | tail -2
+```
+
+The parentheses limit the directory change to a subshell. The middle check extracts each entry's first path component. Our only result was `python`. [Lambda extracts layer files under /opt](https://docs.aws.amazon.com/lambda/latest/dg/python-layers.html), so the directory we select in the file explorer determines the final import location.
+
+| Entry inside the ZIP | Location after extraction | In the normal layer search path? |
+|---|---|---|
+| `python/pandas/` | `/opt/python/pandas/` | Yes |
+| `fred-layer/python/pandas/` | `/opt/fred-layer/python/pandas/` | No |
+| `pandas/` | `/opt/pandas/` | No |
+
+The archive passed its integrity test. We compared all 3,161 files with the staging directory and found no missing, extra or changed files. The contents totaled 97,523,519 bytes and compressed to 28,513,984 bytes, or 27.19 MiB. Directory entries explain why an archive listing can report more entries than our regular-file count.
+
+## Publishing version 1 in the console
+
+1. In **US East (N. Virginia)**, open **Lambda → Layers → Create layer**.
+2. Enter `fred-python-dependencies`. Describe the FRED packages and their versions.
+3. Choose **Upload a .zip file** and select `build/fred-python-dependencies.zip`.
+4. Select **x86_64** and **Python 3.14** as the compatible architecture and runtime. Choose **Create**.
+
+These selections describe our build. They do not convert compiled code for another platform. [Publishing the layer](https://docs.aws.amazon.com/lambda/latest/dg/creating-deleting-layers.html) gave us version 1. Its Amazon Resource Name (ARN) followed this pattern, with a sample account ID.
+
+```text
+arn:aws:lambda:us-east-1:123456789012:layer:fred-python-dependencies:1
+```
+
+The final `:1` identifies the version. At this point we had published a dependency archive. Neither function had used it yet.
+
+# Building the application-only deployment package
+
+We copied the original handler into the new exercise directory, keeping its filename. The following command skips an existing destination.
+
+```bash
+cp -n ../20261219-fred-download-lambda/download_fred_lambda_function.py .
+```
+
+We removed the old environment variable example, changed the key from `DGS10.csv` to `layer-test/DGS10.csv` and added diagnostics. The slash is part of the S3 object key. We did not have to create a folder in S3 beforehand.
+
+## Complete Lambda implementation
+
+Save the following as `download_fred_lambda_function.py`. Importing `Fred` gives us the class used to construct the client. Importing `fredapi` also gives us the module object whose `__file__` attribute reveals its location.
+
+::: {.callout-warning}
+Importing this file calls Parameter Store with `WithDecryption=True`. Running it as a script also downloads the series and writes to S3 using local credentials. For local validation we checked syntax and simulated the external services. Keep the decrypted value and any URLs containing it out of logs.
+:::
+
+```python
+import sys
+
+import boto3
+import fredapi
+import numpy as np
+import pandas as pd
+from fredapi import Fred
+
+# Configuration
+SERIES_ID = "DGS10"
+BUCKET_NAME = "pritamdalal-data-lake-test"
+PARAMETER_NAME = "FRED_API_KEY"
+AWS_REGION = "us-east-1"
+
+
+# Initialize AWS clients
+ssm = boto3.client("ssm", region_name=AWS_REGION)
+s3 = boto3.client("s3", region_name=AWS_REGION)
+
+
+# Retrieve FRED API key from Parameter Store
+parameter = ssm.get_parameter(
+    Name=PARAMETER_NAME,
+    WithDecryption=True,
+)
+
+
+# Initialize FRED client
+fred = Fred(api_key=parameter["Parameter"]["Value"])
+
+
+def download_series(series_id):
+    """Download a time series from FRED."""
+
+    data = fred.get_series(series_id)
+
+    return data
+
+
+def generate_csv(data, series_id):
+    """Convert a pandas Series to a CSV string."""
+
+    csv_data = data.to_csv(
+        index_label="date",
+        header=[series_id],
+        date_format="%Y-%m-%d",
+        na_rep="",
+    )
+
+    return csv_data
+
+
+def upload_to_s3(csv_data, bucket_name, object_key):
+    """Upload a CSV string to S3."""
+
+    response = s3.put_object(
+        Bucket=bucket_name,
+        Key=object_key,
+        Body=csv_data.encode("utf-8"),
+        ContentType="text/csv",
+    )
+
+    return response
+
+
+def lambda_handler(event, context):
+    """Lambda function entry point."""
+
+    # Download data
+    data = download_series(SERIES_ID)
+
+    # Generate CSV
+    csv_data = generate_csv(data, SERIES_ID)
+
+    # Upload to S3
+    object_key = f"layer-test/{SERIES_ID}.csv"
+
+    response = upload_to_s3(csv_data, BUCKET_NAME, object_key)
+
+    # Return execution results
+    return {
+        "status_code": response["ResponseMetadata"]["HTTPStatusCode"],
+        "series_id": SERIES_ID,
+        "observations": len(data),
+        "bytes": len(csv_data.encode("utf-8")),
+        "s3_uri": f"s3://{BUCKET_NAME}/{object_key}",
+        "diagnostics": {
+            "python_version": sys.version,
+            "fredapi_location": fredapi.__file__,
+            "pandas_version": pd.__version__,
+            "pandas_location": pd.__file__,
+            "numpy_version": np.__version__,
+            "numpy_location": np.__file__,
+            "boto3_location": boto3.__file__,
+            "search_path": sys.path,
+        },
+    }
+
+
+# Local execution
+if __name__ == "__main__":
+    result = lambda_handler({}, None)
+    print(result)
+```
+
+`get_series` returns a pandas Series indexed by date. Calling `to_csv` without a file path produces a string in memory. We preserved missing rates as empty fields and counted UTF-8 bytes, the same encoding used for the S3 upload. The returned `status_code` comes directly from S3.
+
+## Checking and compressing the handler
+
+```bash
+python3.14 -B -c '
+from pathlib import Path
+p = Path("download_fred_lambda_function.py")
+compile(p.read_bytes(), str(p), "exec")
+'
+```
+
+Compiling the source checks syntax without executing the module. In a separate offline test we supplied a simulated FRED observation and mocked the AWS clients. We verified the exact CSV bytes, test key and JSON serialization. We reserved the actual permissions check for the console invocation.
+
+In the file explorer we compressed just the Python file and moved the ZIP into `build/`. The equivalent commands show why the resulting archive contains no enclosing directory.
+
+```bash
+app=build/fred-download-layer-test.zip
+zip -q "$app" download_fred_lambda_function.py
+unzip -tq "$app"
+unzip -Z1 "$app"
+unzip -p "$app" download_fred_lambda_function.py | cmp - download_fred_lambda_function.py
+ls -lh build/*.zip
+```
+
+The listing returned exactly `download_fred_lambda_function.py`. We verified that the archived file and edited source were identical.
+
+| Artifact | Regular files | Uncompressed bytes | ZIP bytes |
+|---|---:|---:|---:|
+| Application | 1 | 2,349 | 1,232 |
+| Layer v1 | 3,161 | 97,523,519 | 28,513,984 |
+
+An application update now requires an upload about **99.996% smaller** than the approximately 28 MiB original. The combined uncompressed contents still occupy about 93 MiB. The [Lambda ZIP quotas](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html) apply to the combined uncompressed function and layers. Separating the archives does not increase that allowance.
+
+# Creating a dedicated IAM execution role
+
+The original role permitted `s3:PutObject` on exactly one object, `DGS10.csv`. It could not use that grant to write `layer-test/DGS10.csv`. We wanted the scheduled and experimental functions to have separate write permissions.
+
+```{mermaid}
+flowchart TD
+  F[Test Lambda] -->|Assumes| R[lambda-fred-download-layer-test-role]
+  R -->|AWSLambdaBasicExecutionRole| L[CloudWatch Logs]
+  R -->|AllowReadFredApiKey| P[Read one SSM parameter]
+  R -->|AllowWriteFredLayerTestDGS10| S[Write layer-test/DGS10.csv]
+```
+
+In **IAM → Roles → Create role**, choose **AWS service → Lambda**, attach [AWSLambdaBasicExecutionRole](https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AWSLambdaBasicExecutionRole.html) and name the role `lambda-fred-download-layer-test-role`. Choosing Lambda establishes the trust relationship that lets the service assume the role. The managed policy permits creating log groups and streams and writing log events.
+
+On the new role's **Permissions** tab choose **Add permissions → Create inline policy → JSON** for each of the following policies. Choose **Next**, enter the policy name and choose **Create policy**. An inline policy belongs to this specific role.
+
+## Reading the FRED key
+
+Save this policy as `AllowReadFredApiKey`. Replace the example account ID with the account that owns the parameter.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "AllowReadFredApiKey",
+    "Effect": "Allow",
+    "Action": "ssm:GetParameter",
+    "Resource": "arn:aws:ssm:us-east-1:123456789012:parameter/FRED_API_KEY"
+  }]
+}
+```
+
+The existing SecureString used `alias/aws/ssm`. Our role needed no additional explicit decrypt grant for this configuration. A customer-managed KMS key requires authorization for `kms:Decrypt`. See [Parameter Store access control](https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-access.html).
+
+## Writing the test CSV
+
+Save this policy as `AllowWriteFredLayerTestDGS10`. For another bucket, change the resource and the handler together.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "AllowWriteFredLayerTestDGS10",
+    "Effect": "Allow",
+    "Action": "s3:PutObject",
+    "Resource": "arn:aws:s3:::pritamdalal-data-lake-test/layer-test/DGS10.csv"
+  }]
+}
+```
+
+The [PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html) grant allows repeated writes to this key. It grants no list, read or delete access. Under these policies an accidental change back to the original key would fail.
+
+The identity using the console manages layer versions. The [execution role](https://docs.aws.amazon.com/lambda/latest/dg/lambda-intro-execution-role.html) provides the application's permissions. The handler imports files already present under `/opt`, so we added no layer management actions to its role.
+
+# Creating the function and attaching the layer
+
+1. In **Lambda → Functions**, choose **Create function → Author from scratch**. Set the name, runtime and architecture below. Under **Change default execution role**, choose **Use an existing role** and select the new role.
+2. Choose **Create function**. Under **Configuration → General configuration → Edit**, match the original memory and timeout and save.
+3. Under **Code → Code source → Upload from → .zip file**, upload `build/fred-download-layer-test.zip` and save.
+4. Under **Code → Runtime settings → Edit**, set the handler. The part before the dot names the module without `.py`. The part after it names the Python function.
+5. Under **Code → Layers → Add a layer**, choose **Custom layers**, select `fred-python-dependencies` and version **1**, then choose **Add**.
+
+| Setting | Value used in the walkthrough |
+|---|---|
+| Function | `fred-download-layer-test` in `us-east-1` |
+| Runtime and architecture | Python 3.14, x86_64 |
+| Execution role | `lambda-fred-download-layer-test-role` |
+| Handler | `download_fred_lambda_function.lambda_handler` |
+| Memory and temporary storage | 512 MB each |
+| Timeout | 60 seconds |
+| Attached layers | One, `fred-python-dependencies:1` |
+| Invocation | Manual, no trigger, function URL or VPC attachment |
+
+We kept memory constant because [Lambda also scales CPU with memory](https://docs.aws.amazon.com/lambda/latest/dg/configuration-memory.html). An invocation could take more than 11 seconds, so the usual three-second starting timeout would have interrupted the download.
+
+# Invoking the function and locating the imports
+
+On the **Test** tab create a private event named `test-fred-layer`. Replace the template with the following JSON, save and choose **Test**.
+
+```json
+{}
+```
+
+The [console test](https://docs.aws.amazon.com/lambda/latest/dg/testing-functions.html) invokes the function synchronously. Our handler takes its series ID from a constant, so we needed no event fields. Under **Execution result → Details** we saw the following response.
+
+```json
+{
+  "status_code": 200,
+  "series_id": "DGS10",
+  "observations": 16950,
+  "bytes": 268105,
+  "s3_uri": "s3://pritamdalal-data-lake-test/layer-test/DGS10.csv",
+  "diagnostics": {
+    "python_version": "3.14.10 (main, Nov 16 2026, 19:23:25) [GCC 11.5.0 20240719 (Red Hat 11.5.0-5)]",
+    "fredapi_location": "/opt/python/fredapi/__init__.py",
+    "pandas_version": "3.1.2",
+    "pandas_location": "/opt/python/pandas/__init__.py",
+    "numpy_version": "2.5.5",
+    "numpy_location": "/opt/python/numpy/__init__.py",
+    "boto3_location": "/var/lang/lib/python3.14/site-packages/boto3/__init__.py",
+    "search_path": [
+      "/var/task",
+      "/opt/python/lib/python3.14/site-packages",
+      "/opt/python",
+      "/var/lang/lib/python3.14/site-packages",
+      "/var/runtime",
+      "/var/lang/lib/python314.zip",
+      "/var/lang/lib/python3.14",
+      "/var/lang/lib/python3.14/lib-dynload",
+      "/var/lang/lib/python3.14/site-packages",
+      "/opt/python/lib/python3.14/site-packages"
+    ]
+  }
+}
+```
+
+## Reading the search path
+
+Suppose we had left another copy of pandas in the application ZIP. Which one would Python have loaded? The first four entries of `sys.path` answer that question for normal filesystem imports.
+
+| Order | Directory | Significance |
+|---:|---|---|
+| 1 | `/var/task` | A copy inside the application ZIP would take precedence. |
+| 2 | `/opt/python/lib/python3.14/site-packages` | Python searched this version-specific location even though our first layer contained no packages there. |
+| 3 | `/opt/python` | We found fredapi, pandas and NumPy here. |
+| 4 | `/var/lang/lib/python3.14/site-packages` | Python found the runtime's boto3 here. |
+
+The local interpreter was built with Clang and Lambda's interpreter with GCC. Both reported Python 3.14.10 and loaded the same staged libraries. The successful imports in Lambda completed the compatibility test we began locally.
+
+::: {.callout-note}
+We used the runtime's boto3 to match the original deployment. A layer package such as dateutil can take precedence over a version the SDK expects. [AWS packaging guidance](https://docs.aws.amazon.com/lambda/latest/dg/python-package.html) recommends packaging the SDK and its dependencies together to control their versions. Our five pins cover the staged libraries only.
+:::
+
+## Checking the S3 result
+
+The successful response reported the test key. In **S3 → General purpose buckets → pritamdalal-data-lake-test**, compare the timestamps and sizes of `DGS10.csv` and `layer-test/DGS10.csv`. This check requires the console user's read access.
+
+| Observation | Rows | Bytes |
+|---|---:|---:|
+| December 19 original test | 16,948 | 268,073 |
+| December 22 scheduled object metadata | Unknown | 268,105 |
+| December 22 layer test response | 16,950 | 268,105 |
+
+The [scheduled object check](20261222-fred-scheduled-lambda-check.qmd) supplied an independent size for the root object. The matching December 22 lengths are encouraging. We did not record an independent read of the test object or establish byte-for-byte equality between the two CSVs.
+
+# Comparing cold and warm invocations
+
+The first test reported initialization time. We ran the same event again and saw another initialization. Only the third report omitted it. The relevant log fields from the first run were as follows.
+
+```text
+Duration: 8247.22 ms    Billed Duration: 11333 ms
+Memory Size: 512 MB     Max Memory Used: 192 MB
+Init Duration: 3085.52 ms
+```
+
+```{mermaid}
+flowchart TD
+  A[Test event] --> B{Existing environment reused?}
+  B -->|No| C[Start Python and import libraries]
+  C --> D[Initialize clients and retrieve FRED key]
+  D --> E[Download DGS10]
+  B -->|Yes| E
+  E --> F[Generate CSV and write to S3]
+  F --> G[Return diagnostics]
+```
+
+The statements above `lambda_handler` run when Python initializes the module. During reuse the clients and decrypted key can remain in memory. A key change in Parameter Store may therefore take time to reach an existing environment. The calls inside the handler fetch fresh observations and upload a CSV on every invocation.
+
+## What the reports measured
+
+The original measurements came from December 19. All runs used 512 MB. The table gives durations in milliseconds. A dash means the [Lambda report](https://docs.aws.amazon.com/lambda/latest/dg/python-logging.html) omitted the initialization field.
+
+| Invocation | Init | Duration | Billed | Max memory |
+|---|---:|---:|---:|---:|
+| Original cold | 3,045.55 | 8,346.12 | 11,392 | 193 MB |
+| Original warm | — | 8,069.30 | 8,070 | 194 MB |
+| Layer v1 cold 1 | 3,085.52 | 8,247.22 | 11,333 | 192 MB |
+| Layer v1 cold 2 | 3,002.53 | 7,692.50 | 10,696 | 193 MB |
+| Layer v1 warm | — | 7,455.48 | 7,456 | 194 MB |
+| Version change test, cold | 2,865.22 | 7,871.53 | 10,737 | 193 MB |
+
+The final report came during the versioning experiment. We could not tie it conclusively to v2 or the subsequent rollback. The `$LATEST` label in the log identifies the function version. It does not tell us which layer version was attached.
+
+## Billed time and compute consumption
+
+The first layer run spent about 27% of its measured time initializing. For these invocations the billed duration reconciled with the sum rounded up to a millisecond.
+
+```text
+Cold 1   3,085.52 + 8,247.22 = 11,332.74 ms → 11,333 ms
+Cold 2   3,002.53 + 7,692.50 = 10,695.03 ms → 10,696 ms
+Warm                7,455.48 =  7,455.48 ms →  7,456 ms
+```
+
+At 512 MB, compute consumption in GB-seconds is billed seconds multiplied by 0.5. The second cold run consumed 5.348 GB-s and the warm run 3.728 GB-s. Billed time fell by 3,240 ms, or **30.3%**. Handler duration fell by only 237.02 ms. Most of the difference came from avoiding another initialization.
+
+That comparison measures reuse within the layered function. To investigate the effect of packaging, compare cold starts across the two implementations. The first two layer initializations averaged 3,044.03 ms. The original took 3,045.55 ms. Moving the libraries left Python with essentially the same imports to perform.
+
+The [execution environment lifecycle](https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html) permits reuse without promising a retention period. We cannot infer why the second run was cold. A handful of tests on different days, with network requests and extra diagnostics in the new handler, cannot establish a performance advantage. The upload size reduction is directly measurable.
+
+# Creating a second layer version
+
+How could we prove the function had switched layers if we kept all five library versions identical? We used the two layer entries in the search path. Version 1 placed fredapi in the third search directory. We moved it to the second directory for version 2. This gave us a change we could observe using the diagnostics already deployed.
+
+## Moving one distribution
+
+We duplicated `fred-layer` as `fred-layer-v2` in the file explorer and moved both the package and its metadata in the copy. The shell equivalent below assumes the destination is new.
+
+```bash
+(
+    cd build || exit 1
+    test ! -e fred-layer-v2 || exit 1
+    cp -a fred-layer fred-layer-v2 || exit 1
+    cd fred-layer-v2/python || exit 1
+    target=lib/python3.14/site-packages
+    mkdir -p "$target"
+    mv fredapi fredapi-0.5.2.dist-info "$target/"
+)
+```
+
+```text
+fred-layer-v2/python/
+├── lib/python3.14/site-packages/
+│   ├── fredapi/
+│   └── fredapi-0.5.2.dist-info/
+├── numpy/
+├── numpy.libs/
+├── pandas/
+└── other supporting files
+```
+
+## Testing both search directories locally
+
+On Linux a colon separates entries in `PYTHONPATH`. We supplied both directories in the order we had observed inside Lambda.
+
+```bash
+PYTHONPATH=build/fred-layer-v2/python/lib/python3.14/site-packages:build/fred-layer-v2/python \
+python3.14 -B -S -P -c '
+import sys
+import fredapi, pandas, numpy
+print(*sys.path, sep="\n")
+for module in (fredapi, pandas, numpy):
+    print(module.__name__, module.__file__)
+'
+```
+
+Relative to `build/fred-layer-v2/`, the three results were as follows.
+
+```text
+fredapi  python/lib/python3.14/site-packages/fredapi/__init__.py
+pandas   python/pandas/__init__.py
+numpy    python/numpy/__init__.py
+```
+
+When fredapi imported pandas, Python continued searching the other directories. The two libraries could reside in separate directories and still work together.
+
+## Checking that only the paths changed
+
+We compressed the new `python/` directory to `build/fred-python-dependencies-v2.zip`. The first version remained in place. This equivalent offline check maps each original filename to its expected destination before comparing the bytes.
+
+```python
+from zipfile import ZipFile
+
+def files(archive):
+    return [entry.filename for entry in archive.infolist() if not entry.is_dir()]
+
+def destination(name):
+    prefixes = ("python/fredapi/", "python/fredapi-0.5.2.dist-info/")
+    if name.startswith(prefixes):
+        return "python/lib/python3.14/site-packages/" + name.removeprefix("python/")
+    return name
+
+with ZipFile("build/fred-python-dependencies.zip") as first, \
+     ZipFile("build/fred-python-dependencies-v2.zip") as second:
+    assert first.testzip() is None and second.testzip() is None
+    before = files(first)
+    after = files(second)
+    assert sorted(map(destination, before)) == sorted(after)
+    for name in before:
+        assert first.read(name) == second.read(destination(name))
+    print(len(before), "files checked")
+    print(sum(name != destination(name) for name in before), "files moved")
+```
+
+| Measurement | Version 1 | Version 2 |
+|---|---:|---:|
+| Files | 3,161 | 3,161 |
+| ZIP bytes | 28,513,984 | 28,515,214 |
+| Files relocated relative to v1 | 0 | 10 |
+| Files with changed contents | 0 | 0 |
+
+The second ZIP grew by 1,230 bytes. ZIP archives store path names and directory information along with the file data. The longer paths changed the archive even though all file contents matched.
+
+# Publishing, upgrading and rolling back
+
+## Publishing without upgrading the function
+
+1. Under **Lambda → Layers**, open `fred-python-dependencies` and choose **Create version**.
+2. Upload `fred-python-dependencies-v2.zip`. Keep Python 3.14 and x86_64. Record the new directory layout in the description and choose **Create**.
+3. Confirm version 2 exists. Return to the test function and inspect **Layers** before editing anything.
+4. Invoke the same private test event and inspect `fredapi_location`.
+
+The function still showed version 1 and returned `/opt/python/fredapi/__init__.py`. The `-v2` suffix on our local archive helps us identify a file. AWS assigns the version number when we publish under the existing layer name.
+
+## Switching the attached version
+
+Open **Lambda → Layers → fred-python-dependencies**. Select version **1**, then open **Functions using this version**. Starting with the currently attached version lets us find its consumers. Select only `fred-download-layer-test`, choose **Edit**, change **Layer version** to **2** and choose **Update functions**.
+
+Wait until the update completes. Confirm one attached layer and repeat the test. The response showed the following three locations.
+
+```text
+fredapi  /opt/python/lib/python3.14/site-packages/fredapi/__init__.py
+pandas   /opt/python/pandas/__init__.py
+numpy    /opt/python/numpy/__init__.py
+```
+
+## Restoring the original dependency layout
+
+Repeat the [layer update procedure](https://docs.aws.amazon.com/lambda/latest/dg/adding-layers.html) from **version 2**. Select the same function, choose **Edit**, change the version to **1** and choose **Update functions**. After the update, repeat the invocation. Leave both versions available.
+
+| Action | Attached | Observed `fredapi.__file__` |
+|---|---:|---|
+| First deployment | 1 | `/opt/python/fredapi/__init__.py` |
+| Publish v2 | 1 | `/opt/python/fredapi/__init__.py` |
+| Upgrade | 2 | `/opt/python/lib/python3.14/site-packages/fredapi/__init__.py` |
+| Roll back | 1 | `/opt/python/fredapi/__init__.py` |
+
+The v2 and rollback invocations each returned HTTP 200, 16,950 observations and 268,105 bytes. We changed the layer version twice without changing the handler, uploading another application ZIP or editing the execution role. Rolling back the attachment restored the import location. It did not undo the S3 writes made by earlier invocations.
+
+## An unexpected change in the search path
+
+| Observation | Initial v1 | v2 | Restored v1 |
+|---|---:|---:|---:|
+| Entries in `sys.path` | 10 | 9 | 10 |
+| Occurrences of `/opt/python/lib/python3.14/site-packages` | 2 | 1 | 2 |
+| Occurrences of `/var/lang/lib/python3.14/site-packages` | 2 | 2 | 2 |
+
+The duplicate version-specific entry disappeared when we supplied that directory and reappeared on rollback. A repeated path does not establish that Python loaded a module twice. We used `__file__` to identify the loaded copy. The startup mechanism that produced the duplicate remains an open question.
+
+# Troubleshooting
+
+| Symptom | First check |
+|---|---|
+| `No module named fredapi` | Inspect the attached version and verify that `python/` is at the layer ZIP root. |
+| Native NumPy import fails | Check Python 3.14, x86_64, Linux wheel tags and `numpy.libs`. |
+| Handler cannot be found | List the application ZIP. Match its root filename and function name to the runtime handler. |
+| Unexpected library version | Print `module.__file__`. Look for a copy under `/var/task` that masks the layer. |
+| Failure before the handler starts | Check the module-level SSM lookup, parameter Region, role and key permissions. |
+| S3 access denied | Compare the complete object ARN with the handler's `layer-test/` key. |
+| Version 2 exists but imports are unchanged | Check the version attached to the function. Publishing alone leaves the previous attachment in place. |
+| Second test still reports initialization | Compare completed, consecutive tests without changing configuration. Reuse is possible, never guaranteed. |
+
+# Cleanup and resource management
+
+We left the manually invoked test function on version 1 and retained version 2. We kept its role, logs and test CSV. The original schedule continued to target the original function.
+
+To retire the lab, check for new consumers before removing resources. Delete the test function if it is no longer needed, then review its log group and dedicated role. Check each layer version for other consumers and rollback needs. Once a layer version is deleted, it cannot be attached again. Review versions of the test object separately if bucket versioning is enabled.
+
+::: {.callout-important}
+Preserve the shared SSM parameter, original role, scheduled function, schedule, bucket and root-level `DGS10.csv`. The only S3 key introduced by this exercise was `layer-test/DGS10.csv`.
+:::
+
+# Summary and key lessons
+
+**Verified in the exercise.** A one-file deployment imported three libraries from our layer and boto3 from the runtime. Publishing v2 left the existing function on v1. Changing the attachment changed the observed import path. Rolling back restored it. The biggest measured change was the reduction in application upload size. Initialization remained close to three seconds in the small sample.
+
+**Open questions.** We did not compare the two S3 objects byte for byte, isolate the time spent in individual imports and network requests or establish the cause of the duplicate search path. We did not test an actual package upgrade. We deliberately held library versions constant to isolate the effect of changing the layer layout.
+
+# Follow-up exercises
+
+1. Download both CSVs after runs against the same FRED snapshot. Compare the bytes and inspect any differing dates.
+2. Measure imports, Parameter Store retrieval, the FRED request, CSV formatting and S3 upload separately. Keep credentials out of logs.
+3. Build a shared pandas and NumPy layer for a second function. Decide whether fredapi belongs with the ingestion handler.
+4. Try a compatible dependency upgrade on the test function. Record versions and paths before and after rollback.
+
+# References
+
+- **Earlier work.** [Building the first FRED Lambda](20261219-building-first-aws-lambda-function-with-python-fred-and-s3.qmd), [Lambda layer background](20261220-aws-lambda-layers-for-python-and-fred.qmd), [Scheduled download check](20261222-fred-scheduled-lambda-check.qmd).
+- **Python packaging.** [uv command reference](https://docs.astral.sh/uv/reference/cli/), [wheel compatibility tags](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/), [Python command-line options](https://docs.python.org/3.14/using/cmdline.html).
+- **AWS deployment.** [Python layers](https://docs.aws.amazon.com/lambda/latest/dg/python-layers.html), [Python deployment packages](https://docs.aws.amazon.com/lambda/latest/dg/python-package.html), [Creating and deleting layers](https://docs.aws.amazon.com/lambda/latest/dg/creating-deleting-layers.html), [Updating attached versions](https://docs.aws.amazon.com/lambda/latest/dg/adding-layers.html).
+- **Permissions and execution.** [Execution roles](https://docs.aws.amazon.com/lambda/latest/dg/lambda-intro-execution-role.html), [Parameter Store permissions](https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-access.html), [Python logs](https://docs.aws.amazon.com/lambda/latest/dg/python-logging.html), [Execution environment lifecycle](https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html).

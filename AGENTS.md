@@ -19,5 +19,5 @@
 
 ## Book and publishing
 
-- Edit the book only on request. Synthesize reviewed findings into self-contained chapters and retain the original research. Check book changes with `quarto render book --to html`.
+- Edit the book only on request. Synthesize reviewed findings into self-contained chapters and retain the original research. Check book changes with `uv run quarto render book --to html`.
 - Publish only on explicit request.

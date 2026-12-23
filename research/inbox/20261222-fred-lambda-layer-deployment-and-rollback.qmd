@@ -1,0 +1,188 @@
+---
+title: "Deploying and rolling back a Python layer for the FRED Lambda"
+date: 2026-12-22
+date-format: long
+format:
+  html:
+    embed-resources: true
+    toc: true
+    code-copy: true
+execute:
+  enabled: false
+---
+
+**Lab date** December 22, 2026 · **Research summary** December 23, 2026
+
+## Can we change the dependencies without redeploying the function?
+
+Yes. We deployed the FRED ingestion code in a **1,232-byte ZIP** and supplied its Python dependencies through a separate Lambda layer. We changed where Python found `fredapi` by switching the attached layer from version 1 to version 2. Switching back restored the original import path. The application ZIP stayed unchanged throughout the experiment.
+
+The clearest evidence came from asking Python to report `fredapi.__file__`. That attribute identifies the file Python actually loaded. It let us verify the effect of each configuration change from inside the running function.
+
+## Establishing a baseline
+
+Our [original FRED deployment](20261219-building-first-aws-lambda-function-with-python-fred-and-s3.qmd) downloaded the DGS10 series, the 10-year US Treasury yield, from Federal Reserve Economic Data (FRED). It converted the observations to CSV and uploaded them to Amazon S3. A single ZIP contained both the handler and its dependencies.
+
+For the [Lambda layers lab](20261220-aws-lambda-layers-for-python-and-fred.qmd), we kept that weekday job running and created a second function in `us-east-1`. Both used Python 3.14 on x86_64, 512 MB of memory, 512 MB of temporary storage and a 60-second timeout.
+
+| Setting | Original | Layer experiment |
+|---|---|---|
+| Function | `fred-download-test` | `fred-download-layer-test` |
+| Invocation | Weekdays at 4 PM Chicago time | Manual console test with `{}` |
+| S3 object key | `DGS10.csv` | `layer-test/DGS10.csv` |
+| Dependency location | Inside the function ZIP | `fred-python-dependencies` layer |
+
+We gave the test function its own execution role, `lambda-fred-download-layer-test-role`. An execution role grants permissions to the running code. We attached `AWSLambdaBasicExecutionRole` for logging and added two inline policies. One allowed `ssm:GetParameter` on the existing FRED parameter. The other allowed `s3:PutObject` only on the test object in the same bucket. Under those grants, accidentally reverting the filename would cause a failed write and protect the scheduled job's output.
+
+## Building two deployment packages
+
+The local exercise directory was `examples/lambda/20261222-fred-download-layer/`. We kept the handler and `requirements.txt` there and put generated files under the Git-ignored `build/` directory.
+
+We pinned the five distributions from the original deployment so that changing the packaging would leave the library versions constant.
+
+```text
+fredapi==0.5.2
+numpy==2.5.5
+pandas==3.1.2
+python-dateutil==4.0.0
+tzdata==2026.6
+```
+
+From the exercise directory we installed these packages into an empty staging directory, separate from the project's development environment.
+
+```bash
+mkdir -p build/fred-layer/python
+uv pip install \
+    --target build/fred-layer/python \
+    --python 3.14 \
+    --python-platform x86_64-manylinux_2_28 \
+    --only-binary :all: \
+    --requirements requirements.txt
+```
+
+A wheel is a prebuilt Python package. The `fredapi` wheel carried the portable `py3-none-any` tag. The pandas wheel included `cp314-cp314-manylinux_2_28_x86_64`, identifying CPython 3.14, its binary interface and a Linux x86_64 target. Selecting compatible wheels mattered because pandas and NumPy contain compiled code. The binary-only option prevented a local source build.
+
+We tested the staged imports before packaging.
+
+```bash
+PYTHONPATH=build/fred-layer/python python3.14 -B -S -P -c '
+import fredapi, numpy, pandas, dateutil, tzdata
+for module in (fredapi, numpy, pandas, dateutil, tzdata):
+    print(module.__file__)
+'
+```
+
+All five paths pointed into the staging directory. The flags suppressed bytecode writes, automatic site-package setup and the usual current-directory search entry. We tested the libraries separately because importing the application itself retrieves a decrypted parameter from AWS.
+
+### Why the ZIP roots differ
+
+We used the file explorer to compress the **python directory** for the layer and the **single Python file** for the function. We excluded the temporary uv lock file. The two archives had these layouts, with supporting files omitted for clarity.
+
+```text
+fred-python-dependencies.zip           fred-download-layer-test.zip
+└── python/                            └── download_fred_lambda_function.py
+    ├── fredapi/
+    ├── numpy/
+    ├── numpy.libs/
+    ├── pandas/
+    ├── dateutil/
+    └── tzdata/
+```
+
+Lambda extracts the layer under `/opt`, so the archive entry `python/pandas/` becomes `/opt/python/pandas/`. The function ZIP supplies the handler under `/var/task`. Including the outer `fred-layer/` folder would have placed the libraries one directory too deep. See [AWS's Python layer packaging guide](https://docs.aws.amazon.com/lambda/latest/dg/python-layers.html).
+
+| Verified archive | Files | Compressed bytes |
+|---|---:|---:|
+| Layer v1 | 3,161 | 28,513,984 |
+| Application | 1 | 1,232 |
+| Layer v2 | 3,161 | 28,515,214 |
+
+The original self-contained ZIP was about 28 MiB. Moving the dependencies reduced an application-only upload by about **99.996%**. A fresh deployment still needs approximately 27.2 MiB of compressed dependencies. The saving applies when only the handler changes.
+
+## Deploying and verifying the imports
+
+In the Lambda console we published `fred-python-dependencies` for Python 3.14 and x86_64. We uploaded the application ZIP to the test function, set the handler to `download_fred_lambda_function.lambda_handler` and attached version 1 under **Layers → Add a layer → Custom layers**.
+
+The copied handler wrote to `layer-test/{SERIES_ID}.csv` and returned diagnostics alongside the upload result. These fields made the deployment observable.
+
+```python
+"diagnostics": {
+    "python_version": sys.version,
+    "fredapi_location": fredapi.__file__,
+    "pandas_version": pd.__version__,
+    "pandas_location": pd.__file__,
+    "numpy_version": np.__version__,
+    "numpy_location": np.__file__,
+    "boto3_location": boto3.__file__,
+    "search_path": sys.path,
+}
+```
+
+The first invocation ran Python 3.14.10. It reported **16,950 observations**, **268,105 bytes** and an S3 HTTP status of **200** for `layer-test/DGS10.csv`. The reported length matched the [scheduled object's recorded size](20261222-fred-scheduled-lambda-check.qmd). We did not independently compare the two CSV files byte for byte.
+
+Python searches directories in `sys.path` in order for ordinary filesystem imports. The first four entries explained the results.
+
+| Order | Search directory | What we observed with v1 |
+|---:|---|---|
+| 1 | `/var/task` | The function ZIP contained only the handler |
+| 2 | `/opt/python/lib/python3.14/site-packages` | This path was listed even though v1 had no files there |
+| 3 | `/opt/python` | Python loaded fredapi, pandas 3.1.2 and NumPy 2.5.5 here |
+| 4 | `/var/lang/lib/python3.14/site-packages` | Python loaded the runtime's boto3 here |
+
+A second copy of pandas in the function ZIP could have masked the layer copy. Checking the file paths gave us stronger evidence than a successful import alone. See [AWS's Python dependency search order](https://docs.aws.amazon.com/lambda/latest/dg/python-package.html#python-package-dependencies).
+
+## Did the smaller ZIP improve startup time?
+
+We compared historical December 19 measurements with the test function's December 22 logs. All rows used 512 MB of allocated memory. Times are in milliseconds.
+
+| Invocation | Init | Handler duration | Billed | Max memory |
+|---|---:|---:|---:|---:|
+| Original, cold | 3,045.55 | 8,346.12 | 11,392 | 193 MB |
+| Original, warm | — | 8,069.30 | 8,070 | 194 MB |
+| Layer v1, cold 1 | 3,085.52 | 8,247.22 | 11,333 | 192 MB |
+| Layer v1, cold 2 | 3,002.53 | 7,692.50 | 10,696 | 193 MB |
+| Layer v1, warm | — | 7,455.48 | 7,456 | 194 MB |
+
+A dash means the report contained no separate `Init Duration`. The first two layer invocations both reported initialization. Only the third showed the expected warm pattern. A subsequent invocation during version testing reported 2,865.22 ms of initialization, but the record did not clearly identify the attached version. We excluded it from the version-specific comparison.
+
+On a cold start, Python loads the libraries and runs the module-level code that initializes clients and retrieves the FRED key. On reuse, those objects can survive across requests. The handler still downloads the series, builds the CSV and uploads it each time. The first layer invocation illustrates the billing calculation. Adding 3,085.52 ms and 8,247.22 ms gives 11,332.74 ms, which rounds up to 11,333 ms.
+
+The two v1 cold starts averaged **3,044.03 ms** of initialization, close to the original **3,045.55 ms**. Peak memory ranged from 192 to 194 MB. These few observations, taken on different days with external network calls and extra diagnostics in the test handler, cannot establish a speedup or slowdown. The measurable benefit was the smaller application upload.
+
+See [Lambda execution environment lifecycle](https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html) and [interpreting Python Lambda logs](https://docs.aws.amazon.com/lambda/latest/dg/python-logging.html).
+
+## Proving the upgrade and rollback
+
+We wanted a visible change without introducing a new library release. We copied `build/fred-layer/` to `build/fred-layer-v2/` and moved only `fredapi/` and `fredapi-0.5.2.dist-info/` into `python/lib/python3.14/site-packages/` in the copy. Exactly ten files moved. All 3,161 files retained their original contents.
+
+We tested both search paths locally, in the order observed on Lambda.
+
+```bash
+PYTHONPATH=build/fred-layer-v2/python/lib/python3.14/site-packages:build/fred-layer-v2/python \
+python3.14 -B -S -P -c '
+import fredapi, pandas, numpy
+for module in (fredapi, pandas, numpy):
+    print(module.__file__)
+'
+```
+
+We compressed the new `python/` directory and chose **Create version** on the existing layer. A layer version has immutable contents. The function references a specific version through its Amazon Resource Name (ARN). Publishing v2 left the function pointing to the ARN ending in `:1`.
+
+To switch versions we selected the currently attached version in **Lambda → Layers**, opened **Functions using this version**, selected only the test function, chose **Edit** and updated the layer version. We repeated the operation in reverse for rollback. [AWS documents the version update procedure](https://docs.aws.amazon.com/lambda/latest/dg/adding-layers.html).
+
+| Action | Attached version | Observed `fredapi.__file__` |
+|---|---|---|
+| Initial deployment | 1 | `/opt/python/fredapi/__init__.py` |
+| Publish v2 | 1 | `/opt/python/fredapi/__init__.py` |
+| Switch to v2 | 2 | `/opt/python/lib/python3.14/site-packages/fredapi/__init__.py` |
+| Roll back | 1 | `/opt/python/fredapi/__init__.py` |
+
+The v2 and rollback responses both reported the same observation count, CSV size and successful S3 status as v1. Pandas and NumPy continued loading from `/opt/python`. No application upload or IAM change was needed to switch versions.
+
+**Open question.** The version-specific search directory occurred twice in `sys.path` with v1, once with v2 and twice again after rollback. We reproduced the pattern. The observations do not explain which runtime startup step produced it.
+
+## State at the end of the lab
+
+The test function was back on **version 1**, with version 2 available for another upgrade. The original scheduled function and its role were unchanged. The test function had no scheduled trigger. Its dedicated role, test CSV, logs and both layer versions were left in place.
+
+For a future dependency upgrade, the same procedure provides a rollback plan. Keep the known working layer version available, change the attachment on the test function, verify the loaded paths and application output, and restore the previous attachment if verification fails.

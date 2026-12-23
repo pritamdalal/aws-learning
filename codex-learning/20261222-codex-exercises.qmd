@@ -1,0 +1,113 @@
+---
+title: "Where to go next with Codex"
+subtitle: "Three hands-on exercises in the aws-learning project"
+date: 2026-12-22
+format:
+  html:
+    embed-resources: true
+    toc: true
+execute:
+  enabled: false
+---
+
+These exercises build on the six-lesson Codex workshop. Start with **A** to create a teaching tool you can reuse. Choose **B** for a shorter session or **C** to practice Git. Each exercise stands on its own.
+
+| Exercise | Time | What you'll practice |
+|---|---:|---|
+| A. Create a custom skill | 20–30 min | Writing instructions, using templates, invoking a skill |
+| B. Conduct a multi-agent review | 10–15 min | Dividing an investigation and checking the findings |
+| C. Experiment with Git worktrees | 20–30 min | Isolating edits and bringing them back into your main checkout |
+
+Work from the project root. Keep the exercises offline with respect to your AWS account. You can consult public documentation. Run Git commands yourself and keep any commits local because pushing to `main` triggers the book publishing workflow.
+
+## A. Create your first custom skill
+
+**Goal.** Turn an AWS topic into a structured lab tailored to your FRED data lake. Use Lambda layers as the first test case.
+
+### Try it
+
+1. Pick the sections you want every lab to include. Consider the learning objective, prerequisites, costs, permissions, steps, expected results, troubleshooting, cleanup and a knowledge check.
+2. Give Codex the prompt below. Review the proposed skill's description carefully. It should make clear when to use the skill.
+3. Start a fresh Codex session in the project and try the two test prompts. Compare the results.
+
+> Create a project skill called `aws-lab` in `.agents/skills/aws-lab/`. Include a `SKILL.md` and a reusable lab template. Use my FRED data lake and shared uv environment where relevant. Separate offline exercises from optional live steps. Generate the lab in chat by default and never perform the lab steps automatically. Show me how to invoke the skill. Leave the book, research notes and examples unchanged.
+
+### Test prompts
+
+- `$aws-lab Design a Lambda layers lab using my existing FRED handler. Include a comparison with the original deployment package.`
+- `$aws-lab Design an offline exercise on S3 object keys using examples/s3/upload_csv.py and a mock client.`
+
+**Done when** both labs follow the same structure, each has a different way to check success, and you can explain which instructions belong in the skill versus the project's `AGENTS.md`.
+
+[OpenAI guide to building skills](https://learn.chatgpt.com/docs/build-skills)
+
+## B. Conduct a multi-agent project review
+
+**Goal.** Practice combining independent reviews into a short list of findings you can verify.
+
+### Try it
+
+Give Codex three separate assignments in one prompt.
+
+> Use three subagents for a read-only review. Have one assess the teaching value of my Python examples, one look for unanswered questions in my research notes, and one inspect my FRED pipeline for reliability concerns. Exclude packaged dependencies and rendered HTML. Do not run examples, use Git, edit files or contact AWS. Ask each agent for its two most important findings, supporting file paths and any uncertainty. Combine overlapping findings, explain disagreements and recommend three next steps.
+
+Pick the highest-priority finding and open the cited source. For example, if the review says the scheduled Lambda succeeded, check whether the source records an actual invocation or describes how to verify one.
+
+**Done when** you can trace one finding to a specific passage or function, identify one uncertainty and choose a follow-up exercise.
+
+[OpenAI guide to subagents](https://learn.chatgpt.com/docs/agent-configuration/subagents)
+
+## C. Experiment with Git worktrees
+
+**Goal.** Add an offline test for the S3 upload example in a separate checkout while keeping your main working directory available.
+
+### Create an isolated checkout
+
+Run these commands yourself from `aws-learning/`. Check that the branch and sibling directory names are available first. If either exists, choose a fresh name and use it throughout.
+
+```bash
+git status --short --branch
+git worktree list
+git branch --list practice/s3-test
+ls -d ../aws-learning-s3-test
+```
+
+A missing directory is expected. Create the new branch and checkout from your current commit.
+
+```bash
+git worktree add -b practice/s3-test ../aws-learning-s3-test HEAD
+git worktree list
+```
+
+### Make and compare changes
+
+Open Codex in `../aws-learning-s3-test` and give it this prompt.
+
+> Confirm your working directory before editing. Add one offline test for `examples/s3/upload_csv.py` that checks importing the module makes no AWS client calls. Substitute a mock for boto3 before import. Run the test and explain what it proves. Leave the upload script unchanged. I'll run Git commands myself.
+
+Run `git status --short --branch` in both directories. The new test should appear only in the practice checkout. A new untracked file appears in `git status` before it appears in `git diff`.
+
+### Optional integration
+
+If you want to keep the test, stage only its file in the practice checkout, inspect `git diff --staged`, and commit it there. Return to the original checkout. Confirm you're on a clean `main` and review the practice commits before integrating.
+
+```bash
+git log --oneline HEAD..practice/s3-test
+git diff --stat HEAD...practice/s3-test
+```
+
+If the changes are the ones you want, run `git merge --ff-only practice/s3-test`. This stops if the branches have diverged. Once the practice checkout is clean and you've preserved the work you want, remove it from the original checkout with `git worktree remove ../aws-learning-s3-test`. The practice branch remains available.
+
+**Done when** you can explain why a second conversation in the original directory would share your edited files, while a second worktree keeps the edits separate.
+
+[OpenAI guide to worktrees](https://learn.chatgpt.com/docs/environments/git-worktrees)
+
+## Practice log
+
+Update this table after each session.
+
+| Exercise | Date completed | What I verified | What I want to try next |
+|---|---|---|---|
+| A. Custom skill | | | |
+| B. Multi-agent review | | | |
+| C. Git worktrees | | | |

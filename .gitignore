@@ -10,9 +10,11 @@
 # Book output
 /book/_book/
 
-# AWS Lambda deployment artifacts
-/examples/lambda/*.zip
-/examples/lambda/lambda_deployment_package/
+# AWS local configuration and credentials
+.aws/
+
+# Lambda deployment archives
+/examples/lambda/**/*.zip
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
