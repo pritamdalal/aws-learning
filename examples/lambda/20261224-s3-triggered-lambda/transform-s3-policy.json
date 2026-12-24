@@ -1,0 +1,23 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadBronzeCsv",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": [
+        "arn:aws:s3:::pritamdalal-data-lake-bronze/fred/event-test/example.csv",
+        "arn:aws:s3:::pritamdalal-data-lake-bronze/fred/event-test/DGS10.csv"
+      ]
+    },
+    {
+      "Sid": "WriteSilverParquet",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": [
+        "arn:aws:s3:::pritamdalal-data-lake-silver/fred/event-test/example.parquet",
+        "arn:aws:s3:::pritamdalal-data-lake-silver/fred/event-test/DGS10.parquet"
+      ]
+    }
+  ]
+}

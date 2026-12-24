@@ -1,0 +1,65 @@
+---
+title: "Immutable bronze snapshots and one current silver dataset"
+subtitle: "Proposed interactive lab · FRED DGS10"
+date: 2026-12-24
+date-title: "Planning date"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+    number-sections: true
+execute:
+  enabled: false
+---
+
+# Research question
+
+Can we reproduce the DGS10 dataset our system acquired on a particular day while giving everyday analysis a single, dependable Parquet file?
+
+In the [completed S3 event lab](../inbox/20261224-lab-fred-s3-event-driven-bronze-to-silver.qmd), one ingestion produced 16,951 bronze rows and 16,228 valid yields. The latest observation was December 22 even though the download occurred on December 24. An **observation date** identifies the day a yield describes. An **ingestion date** identifies when we captured that edition of the series. The next lab will preserve both.
+
+# Architecture decisions
+
+| Layer | Decision | Reason |
+|---|---|---|
+| Bronze | Preserve each accepted full CSV under a unique date partition. Retain the series filename. | Keep the input available for audit and replay, including missing yields. |
+| Silver | Maintain one current Parquet dataset per series. | Give routine analysis a stable path without combining overlapping historical snapshots. |
+| Historical research | Rebuild a requested edition from its bronze snapshot in an isolated location. | Reproduce an earlier result without changing the current dataset. |
+
+Illustrative keys for two capture dates are shown below. Use an isolated lab prefix while experimenting. Preserve the completed lab and the original schedule.
+
+```text
+pritamdalal-data-lake-bronze
+└── fred/series_id=DGS10/
+    ├── ingestion_date=2026-12-24/DGS10.csv
+    └── ingestion_date=2026-12-28/DGS10.csv
+
+pritamdalal-data-lake-silver
+└── fred/DGS10.parquet
+```
+
+A partition is a group of objects identified by a shared key prefix. Here the prefix records which series was captured and on which day. The second date is illustrative. No future ingestion has been verified.
+
+# Proposed experiments
+
+1. **Partition design.** Define what counts as an ingestion day, including the time zone, same-day retries and a second legitimate capture. Start with one accepted snapshot per day.
+2. **Key generation.** Derive the series and ingestion partitions from a controlled clock. Explore a run near midnight and preserve `DGS10.csv`.
+3. **Write protection.** Try a first write, an identical retry and a conflicting same-day write. Explore [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) and distinguish a cooperative writer from enforced protection against replacement or deletion.
+4. **IAM scope.** Move from exact test keys to narrowly scoped dated prefixes. Separate ingestion, transformation and replay permissions. Keep the replay identity unable to replace current silver.
+5. **Event routing.** Route only intended bronze CSV uploads to the transformation. Avoid overlapping rules with the earlier experiment.
+6. **Input validation.** Decode the notification and validate the series, partition date and filename before processing. Try a mismatched key.
+7. **Data lineage.** Record the source key, capture time, transformation revision and row counts with the Parquet file. Preserve enough code and dependency information to repeat the conversion.
+8. **Current-state protection.** Deliver a newer snapshot before an older one, then repeat a notification. Decide how to compare freshness and prevent concurrent writers from undoing that decision. S3 event [sequencers cannot order different keys](https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-content-structure.html).
+9. **End-to-end reconciliation.** Process two distinguishable DGS10 snapshots. Verify both original inputs survive and the single current silver dataset matches the newer accepted snapshot.
+10. **Historical replay.** Rebuild the earlier snapshot independently, reconcile its observations and verify the current silver object remains unchanged.
+
+# Evidence of success
+
+The decisive experiment uses two controlled snapshots with a known difference in one yield. The earlier value must remain recoverable after the later value becomes current. A repeat write must leave the original bronze input intact. A delayed event and an intentional replay must both leave the newer silver result intact. Record the source keys, transformation revision, counts and differing observation so someone else can reproduce the result.
+
+Daily captures establish what this pipeline collected from the start of retention. They cannot establish every intraday publication time or recover editions that predate collection. ALFRED and Apache Iceberg are reserved for future lessons.
+
+# Starting a future Codex session
+
+Read this overview, the [December 22 Lambda layer lab](../archive/lambda/20261222-fred-lambda-layer-deployment-and-rollback.qmd) and the [December 24 pipeline lab](../inbox/20261224-lab-fred-s3-event-driven-bronze-to-silver.qmd). Use DGS10 as the working example. Begin with the ingestion-day decision and develop the exercises interactively, one checkpoint at a time. Codex explains and implements code changes and runs local checks. The learner performs console exercises and shares results. Adapt the next experiment to the evidence.

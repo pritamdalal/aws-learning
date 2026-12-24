@@ -1,0 +1,708 @@
+---
+title: "Research Session 2 — Event-Driven Data Processing with Amazon S3 and AWS Lambda"
+subtitle: "Background reading"
+date: 2026-12-23
+date-format: long
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    code-copy: true
+execute:
+  enabled: false
+---
+
+I've reviewed your December 20 study plan, the December 20 Lambda layers chapter and the December 22 practical lab.
+
+I suggest we follow the same learning approach that worked well in Session 1. We'll begin with background reading, develop an understanding of the underlying AWS architecture, explore some design decisions and then graduate to a practical lab using your existing FRED data lake.
+
+::: {.callout-note title="Research question"}
+How can I configure Amazon S3 to automatically invoke a Python Lambda function whenever a CSV file is uploaded to my bronze bucket, transform the contents of that file and save the results to my silver bucket?
+:::
+
+I would organize this session into five parts.
+
+| Part | Topic | Learning objective |
+|---|---|---|
+| 1 | Event-driven architecture | Understand why event-driven processing is useful |
+| 2 | S3 Event Notifications | Understand how S3 communicates with Lambda |
+| 3 | Lambda event payloads | Learn how Python discovers which object was uploaded |
+| 4 | Permissions and design considerations | Understand IAM, asynchronous execution and duplicate events |
+| 5 | Practical lab | Build and verify an automated bronze-to-silver pipeline |
+
+Let's begin with the background material.
+
+# What is event-driven architecture?
+
+Think back to the Lambda function you developed on December 19.
+
+You created a Python application that performs several operations.
+
+1. Retrieves your FRED API key from Parameter Store.
+2. Downloads the historical 10-year Treasury yield series.
+3. Converts the observations into CSV format.
+4. Uploads the CSV to Amazon S3.
+
+You subsequently configured that function to execute every weekday at 4 p.m. Central time.
+
+You also worked with Nate on a second Lambda function that reads a file from one bucket, filters its contents and writes the results to another bucket.
+
+You now have an interesting architectural problem.
+
+**How does the second Lambda function know when the first Lambda function has finished its work?**
+
+There are several ways we could solve this problem.
+
+## Approach A — Schedule both functions {.unnumbered}
+
+We could configure two independent schedules.
+
+```text
+4:00 PM ───► Ingestion Lambda
+                    │
+                    ▼
+               Bronze Bucket
+
+4:05 PM ───► Transformation Lambda
+                    │
+                    ▼
+               Silver Bucket
+```
+
+This would be relatively easy to implement.
+
+However, consider the following scenarios.
+
+- What if the FRED API is unusually slow?
+- What if the ingestion Lambda fails entirely?
+- What if yesterday's CSV is still sitting in the bronze bucket?
+- What if you manually download a new dataset at noon?
+- What if you begin downloading 100 different economic series?
+
+The fundamental problem is that the second schedule knows what time it is, but it doesn't know whether new data has arrived.
+
+## Approach B — Have the first Lambda invoke the second {.unnumbered}
+
+We could modify your ingestion function to invoke the transformation function using boto3.
+
+Conceptually, the end of your ingestion function might look like this.
+
+```python
+import json
+
+import boto3
+
+
+def invoke_transformation(bucket, key):
+    lambda_client = boto3.client("lambda")
+
+    lambda_client.invoke(
+        FunctionName="fred-transform",
+        InvocationType="Event",
+        Payload=json.dumps({
+            "bucket": bucket,
+            "key": key,
+        }).encode("utf-8"),
+    )
+```
+
+The architecture would look like this.
+
+```text
+          Ingestion Lambda
+             │        │
+             │        └──────► Transformation Lambda
+             ▼                         │
+        Bronze Bucket                  ▼
+                                 Silver Bucket
+```
+
+This solves the timing problem, but introduces a concept called **coupling**.
+
+The ingestion function now needs to know something about the transformation function. It needs its name, permission to invoke it and knowledge of the input it expects.
+
+What happens if you eventually want three different applications to process the same downloaded file?
+
+You may find yourself repeatedly modifying the ingestion application.
+
+## Approach C — Let Amazon S3 announce that a file has arrived {.unnumbered}
+
+This is the approach I recommend studying today.
+
+```text
+            EventBridge Scheduler
+                     │
+                     ▼
+              Ingestion Lambda
+                     │
+                     │ PutObject
+                     ▼
+               Bronze Bucket
+                     │
+                     │ ObjectCreated
+                     ▼
+           Transformation Lambda
+                     │
+                     │ PutObject
+                     ▼
+               Silver Bucket
+```
+
+Whenever a matching object is created in the bronze bucket, Amazon S3 generates an event notification that invokes the transformation Lambda.
+
+The ingestion function doesn't need to know that a transformation function exists.
+
+You could even manually upload a CSV using the S3 console and initiate the same downstream processing.
+
+This is an example of **event-driven architecture**.
+
+An event is a record of something that has happened. Applications can respond to these events independently.
+
+| Event | Possible response |
+|---|---|
+| A CSV file arrives in S3 | Clean and standardize the data |
+| A photograph is uploaded | Generate a thumbnail |
+| A customer places an order | Send an order confirmation |
+| A financial transaction is recorded | Calculate portfolio exposure |
+| A new economic release arrives | Update an economic dashboard |
+
+One of the major benefits of this architecture is **loose coupling**. Applications can evolve independently while communicating through events.
+
+Recommended reading — [AWS — What is an event-driven architecture?](https://aws.amazon.com/event-driven-architecture/)
+
+# What are S3 Event Notifications?
+
+Amazon S3 has a built-in feature called **S3 Event Notifications**.
+
+You can configure a bucket to notify another AWS service when particular activities occur within that bucket.
+
+A notification configuration answers three questions.
+
+| Question | Our proposed configuration |
+|---|---|
+| What happened? | An object was created |
+| Which objects are interesting? | CSV files under `layer-test/` |
+| Who should be notified? | Our transformation Lambda |
+
+## Types of S3 events
+
+S3 supports a variety of event types.
+
+| Event type | Meaning |
+|---|---|
+| `s3:ObjectCreated:Put` | An object was uploaded using a PUT request |
+| `s3:ObjectCreated:Post` | An object was created using POST |
+| `s3:ObjectCreated:Copy` | An object was created by copying another object |
+| `s3:ObjectCreated:CompleteMultipartUpload` | A multipart upload was completed |
+| `s3:ObjectCreated:*` | Any supported object creation operation |
+| `s3:ObjectRemoved:*` | An object was removed |
+
+For our first experiment, I recommend using **All object create events**, represented by `s3:ObjectCreated:*`.
+
+There's an important detail here that is particularly relevant to your FRED application.
+
+Your existing Lambda repeatedly writes to the same object key.
+
+```text
+s3://pritamdalal-data-lake-test/DGS10.csv
+```
+
+Writing a replacement object to that key also generates an object creation event. You don't need to invent a new filename every day for the trigger to work.
+
+## Where can S3 send notifications?
+
+Lambda is one of several possible destinations.
+
+| Destination | Typical application |
+|---|---|
+| AWS Lambda | Execute application code |
+| Amazon SQS | Place work into a queue |
+| Amazon SNS | Distribute notifications to subscribers |
+| Amazon EventBridge | Route events using configurable rules |
+
+For this session, we'll concentrate on direct S3-to-Lambda notifications.
+
+We'll have a natural opportunity to introduce SQS during Session 4, when we investigate failure and recovery mechanisms.
+
+Recommended reading — [Amazon S3 Event Notifications](https://docs.aws.amazon.com/AmazonS3/latest/userguide/EventNotifications.html) and [Supported event types and destinations](https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-how-to-event-types-and-destinations.html).
+
+## Filtering notifications using prefixes and suffixes
+
+Recall that your December 22 Lambda layer experiment wrote its output to a separate location.
+
+```text
+pritamdalal-data-lake-test/
+├── DGS10.csv
+└── layer-test/
+    └── DGS10.csv
+```
+
+This gives us a particularly convenient opportunity to conduct an isolated experiment.
+
+We could configure an S3 notification with the following filters.
+
+| Setting | Value |
+|---|---|
+| Event type | All object create events |
+| Prefix | `layer-test/` |
+| Suffix | `.csv` |
+
+A **prefix** identifies the beginning of an object key. A **suffix** identifies its ending.
+
+Both conditions must be satisfied.
+
+| Object key | Invokes Lambda? |
+|---|---|
+| `DGS10.csv` | No |
+| `layer-test/DGS10.csv` | Yes |
+| `layer-test/DGS2.csv` | Yes |
+| `layer-test/DGS10.json` | No |
+| `layer-test/archive/DGS10.csv` | Yes |
+| `other/DGS10.csv` | No |
+
+Notice that the prefix includes a trailing slash and the suffix does not contain a wildcard.
+
+S3 notification filters do not support `*` wildcards in prefix and suffix values.
+
+We'll also need to inspect any existing notification rules before adding our own, since S3 restricts overlapping filters for the same event types.
+
+See [Configuring event notifications using object key name filtering](https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-how-to-filtering.html).
+
+# How does Lambda know which file was uploaded?
+
+This is probably the most interesting Python aspect of today's research.
+
+Recall the signature of your existing Lambda handler.
+
+```python
+def lambda_handler(event, context):
+    ...
+```
+
+When you manually tested your FRED ingestion function, you supplied an empty JSON object.
+
+```json
+{}
+```
+
+Your application didn't require any information from the event because it already knew which economic series to download and where to save it.
+
+Our transformation Lambda will be different.
+
+The `event` parameter becomes central to the application's implementation.
+
+## The S3 event payload
+
+When S3 invokes Lambda, it supplies a JSON document containing information about the event.
+
+Here is a simplified illustrative example using your existing test location.
+
+```json
+{
+  "Records": [
+    {
+      "eventSource": "aws:s3",
+      "awsRegion": "us-east-1",
+      "eventName": "ObjectCreated:Put",
+      "s3": {
+        "bucket": {
+          "name": "pritamdalal-data-lake-test"
+        },
+        "object": {
+          "key": "layer-test%2FDGS10.csv",
+          "size": 268105
+        }
+      }
+    }
+  ]
+}
+```
+
+Python receives this JSON document as a dictionary.
+
+Notice something important.
+
+**The event contains information about the CSV file. The CSV contents remain in S3.**
+
+The Lambda function must retrieve those contents separately.
+
+## Extracting information from the event
+
+Let's start with a very simple Python function.
+
+```python
+from urllib.parse import unquote_plus
+
+
+def lambda_handler(event, context):
+
+    for record in event["Records"]:
+
+        bucket = record["s3"]["bucket"]["name"]
+
+        encoded_key = record["s3"]["object"]["key"]
+        key = unquote_plus(encoded_key)
+
+        size = record["s3"]["object"]["size"]
+
+        print(f"Bucket: {bucket}")
+        print(f"Key: {key}")
+        print(f"Size: {size:,} bytes")
+```
+
+Given our illustrative event, we would expect the following output.
+
+```text
+Bucket: pritamdalal-data-lake-test
+Key: layer-test/DGS10.csv
+Size: 268,105 bytes
+```
+
+There are two details worth investigating.
+
+### Why do we use a loop?
+
+The S3 event structure contains a list called `Records`.
+
+Writing the handler to iterate through that list allows it to process each record supplied in the event.
+
+### Why do we use `unquote_plus`?
+
+S3 URL-encodes object keys in event notifications.
+
+For example, an object named `Treasury Rates.csv` may appear as `Treasury+Rates.csv` in the notification.
+
+Python's standard library provides a convenient way to decode these values.
+
+```python
+from urllib.parse import unquote_plus
+
+key = unquote_plus("Treasury+Rates.csv")
+
+print(key)
+```
+
+```text
+Treasury Rates.csv
+```
+
+Failing to decode the object key can cause the subsequent S3 download to fail.
+
+See [Amazon S3 event message structure](https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-content-structure.html).
+
+## Reading the actual CSV from S3
+
+Once we know the bucket and object key, we can retrieve the file using familiar boto3 operations.
+
+```python
+from io import BytesIO
+
+import boto3
+import pandas as pd
+
+
+def read_csv_from_s3(bucket, key):
+
+    s3 = boto3.client("s3")
+
+    response = s3.get_object(
+        Bucket=bucket,
+        Key=key,
+    )
+
+    # Read the object's contents into memory.
+    csv_bytes = response["Body"].read()
+
+    # Give pandas an in-memory binary file.
+    data = pd.read_csv(BytesIO(csv_bytes))
+
+    return data
+```
+
+This is similar to the in-memory CSV processing you performed in your first Lambda exercise, except that we're now working in the opposite direction.
+
+```text
+Ingestion Lambda
+
+pandas Series
+      │
+      ▼
+   CSV string
+      │
+      ▼
+   S3 object
+
+
+Transformation Lambda
+
+   S3 object
+      │
+      ▼
+    Bytes
+      │
+      ▼
+pandas DataFrame
+```
+
+For your relatively small FRED datasets, processing the entire file in memory is a reasonable starting point.
+
+# Permissions and architectural considerations
+
+## Two different kinds of permissions
+
+This is an excellent opportunity to expand your understanding of IAM.
+
+In your previous labs, you became familiar with Lambda execution roles.
+
+For this exercise, we need to understand two separate permission relationships.
+
+```text
+       Amazon S3
+           │
+           │ Permission to invoke
+           ▼
+    Lambda Function
+           │
+           │ Assumes execution role
+           ▼
+       IAM Role
+           │
+           ├──► Read bronze objects
+           ├──► Write silver objects
+           └──► Write CloudWatch logs
+```
+
+### Permission 1 — Can S3 invoke Lambda?
+
+The Lambda function has a **resource-based policy**.
+
+This policy can grant the S3 service permission to invoke the function, restricted to the intended source bucket and AWS account.
+
+The relevant action is `lambda:InvokeFunction`.
+
+When we add an S3 trigger through the Lambda console, the console can configure this permission for us.
+
+### Permission 2 — What can Lambda do after it starts?
+
+The Lambda execution role determines which AWS resources the running application can access.
+
+Our proposed transformation function would require the following permissions, assuming standard S3-managed encryption.
+
+| Permission | Purpose |
+|---|---|
+| `s3:GetObject` | Retrieve the bronze CSV |
+| `s3:PutObject` | Save the silver CSV |
+| `logs:CreateLogGroup` | Create its CloudWatch log group if needed |
+| `logs:CreateLogStream` | Create a log stream |
+| `logs:PutLogEvents` | Record application output |
+
+It doesn't need access to your FRED API key or Parameter Store.
+
+This gives us another practical example of the **principle of least privilege**.
+
+See [Using Lambda with Amazon S3](https://docs.aws.amazon.com/lambda/latest/dg/with-s3.html).
+
+## Synchronous versus asynchronous invocation
+
+When you manually invoked your Lambda function from the console, you waited for the application to finish and received a response.
+
+That's an example of synchronous invocation.
+
+S3 invokes Lambda **asynchronously**.
+
+| Characteristic | Synchronous | Asynchronous |
+|---|---|---|
+| Example | Lambda console test | S3 event notification |
+| Caller waits for application completion | Yes | No |
+| Application result returned directly to caller | Yes | No |
+| Execution failures | Caller handles the result | Lambda has asynchronous retry mechanisms |
+
+This has an interesting implication for our application.
+
+Suppose the transformation Lambda contains the following statement.
+
+```python
+return {
+    "statusCode": 200,
+    "rows_processed": 16950,
+}
+```
+
+Who receives this information when S3 invokes the function?
+
+S3 doesn't wait for or use that return value. We'll want to record useful processing information in CloudWatch Logs instead.
+
+We must also be careful about how we handle exceptions. Returning a dictionary containing `statusCode: 500` still counts as a successful Python handler execution from Lambda's perspective. An unhandled exception signals an execution failure.
+
+We'll investigate this more thoroughly in Sessions 3 and 4.
+
+See [Invoking Lambda functions asynchronously](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async.html).
+
+## Preventing recursive invocations
+
+Consider the following configuration.
+
+```text
+              S3 Bucket
+                  │
+                  │ CSV uploaded
+                  ▼
+           Lambda Function
+                  │
+                  │ Save processed CSV
+                  ▼
+              S3 Bucket
+                  │
+                  │ CSV uploaded
+                  ▼
+           Lambda Function
+                  │
+                  ▼
+                 ...
+```
+
+We've accidentally created a feedback loop.
+
+Every execution generates another event that invokes the same function.
+
+This can lead to unnecessary executions and AWS charges.
+
+There are two common ways to prevent this.
+
+- Use separate input and output buckets.
+- Use carefully separated input and output prefixes, with a notification filter that matches only the input prefix.
+
+For your data lake, I recommend retaining the separate bronze and silver bucket design you began exploring with Nate.
+
+## Duplicate events and idempotency
+
+Amazon S3 Event Notifications provide **at-least-once delivery**. Notifications may occasionally be duplicated and can arrive out of order.
+
+This introduces an important data engineering concept called **idempotency**.
+
+An operation is idempotent when repeating it produces the same intended result as performing it once.
+
+Consider two possible implementations.
+
+### Design A — Append observations {.unnumbered}
+
+```text
+First execution      → 16,950 observations
+Duplicate execution  → 33,900 observations
+```
+
+This would be problematic.
+
+### Design B — Replace the processed dataset {.unnumbered}
+
+```text
+First execution      → 16,950 observations
+Duplicate execution  → 16,950 observations
+```
+
+For an unchanged source file and a deterministic transformation, overwriting a fixed silver key gives us a simple form of idempotency at the dataset level.
+
+It doesn't eliminate duplicate execution costs or additional S3 object versions.
+
+There's also a more subtle problem worth considering. What happens if the original CSV is replaced again before the transformation Lambda reads it?
+
+We'll eventually investigate object version IDs, event ordering and the `sequencer` field. For this first lab, understanding the limitation is sufficient.
+
+# Connecting today's research to Lambda layers
+
+Your previous research session gives us a useful head start.
+
+On December 22, you successfully published the `fred-python-dependencies` layer containing the Python libraries required by your ingestion application.
+
+We could attach that same layer version to our new transformation function, using the compatible Python 3.14 and x86_64 configuration.
+
+```text
+          fred-python-dependencies:1
+                    │
+          ┌─────────┴─────────┐
+          ▼                   ▼
+    Ingestion Lambda    Transformation Lambda
+          │                   │
+          ▼                   ▼
+      fredapi               pandas
+      pandas                NumPy
+      NumPy
+```
+
+This would allow us to experience one of the main benefits of Lambda layers firsthand.
+
+**Two independently deployed Lambda functions can reference the same published dependency layer.**
+
+It also raises an architectural question from the previous research session.
+
+Should we eventually separate our dependencies?
+
+| Layer | Contents | Consumers |
+|---|---|---|
+| `python-data-science` | pandas, NumPy and supporting packages | Both functions |
+| `python-fred` | fredapi | Ingestion function |
+
+For this lab, I recommend reusing your existing layer. We can revisit its organization once we have more applications consuming it.
+
+# Recommended background reading {.unnumbered}
+
+I suggest reading the following AWS documentation in this order.
+
+| Order | Reading | Focus |
+|---|---|---|
+| 1 | [S3 Event Notifications](https://docs.aws.amazon.com/AmazonS3/latest/userguide/EventNotifications.html) | Overall architecture |
+| 2 | [Using Lambda with Amazon S3](https://docs.aws.amazon.com/lambda/latest/dg/with-s3.html) | Integration and permissions |
+| 3 | [S3 event message structure](https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-content-structure.html) | Understanding the JSON payload |
+| 4 | [Filtering object key names](https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-how-to-filtering.html) | Prefixes, suffixes and overlapping rules |
+| 5 | [Asynchronous invocation](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async.html) | Execution and retry behavior |
+| 6 | [AWS tutorial — Using an S3 trigger to invoke Lambda](https://docs.aws.amazon.com/lambda/latest/dg/with-s3-example.html) | Practical implementation |
+
+# Proposed practical lab — Automating the bronze-to-silver pipeline {.unnumbered}
+
+**Estimated duration** is 90–120 minutes.
+
+**Research question.** Can we automatically transform a FRED CSV whenever it arrives in S3, using our existing Python dependency layer and without modifying the scheduled ingestion function?
+
+```text
+              Manual Console Test
+                       │
+                       ▼
+             fred-download-layer-test
+                       │
+                       ▼
+       pritamdalal-data-lake-test
+              layer-test/DGS10.csv
+                       │
+                       │ S3 ObjectCreated
+                       ▼
+            fred-transform-layer-test
+                       │
+                       ▼
+                 Silver Bucket
+              layer-test/DGS10.csv
+```
+
+We'll preserve your original scheduled Lambda and its root-level `DGS10.csv` as our baseline.
+
+The [practical lab](20261223-lab-s3-triggered-lambda.qmd) walks through all seven exercises.
+
+# Questions to think about before the lab {.unnumbered}
+
+1. Does the ingestion Lambda need permission to invoke the transformation Lambda?
+2. Does S3 send Lambda the actual CSV contents?
+3. What happens if we upload an object with the same name twice?
+4. Will an object that existed before we configured the trigger automatically be processed?
+5. Why does the transformation Lambda need its own execution role?
+6. What happens if the transformation Lambda successfully reads a CSV but fails to write the silver object?
+7. Can two Lambda functions use the same dependency layer simultaneously?
+8. How can we prevent an infinite loop of Lambda invocations?
+9. If S3 delivers the same notification twice, will our financial dataset contain duplicate observations?
+10. How would we know if the ingestion Lambda succeeded but the transformation Lambda failed?
+
+That last question leads directly into **Session 3 — Monitoring a serverless data pipeline with Amazon CloudWatch**.
+
+---
+
+My recommendation is that we work through the background material and any questions you have first, just as we did with Lambda layers. We can then begin the practical lab with the diagnostic Lambda and build up to the complete transformation pipeline.

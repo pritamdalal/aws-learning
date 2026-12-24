@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "WriteBronzeEventTestDGS10",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::pritamdalal-data-lake-bronze/fred/event-test/DGS10.csv"
+    }
+  ]
+}
