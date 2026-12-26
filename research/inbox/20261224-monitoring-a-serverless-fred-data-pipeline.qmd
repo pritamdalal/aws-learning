@@ -1,0 +1,1761 @@
+---
+title: "Session 3 — How do I monitor a serverless data pipeline?"
+date: 2026-12-24
+date-title: "Research date"
+format:
+  html:
+    embed-resources: true
+    html-math-method: mathml
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    code-copy: true
+    code-overflow: wrap
+execute:
+  enabled: false
+---
+
+**I recommend studying CloudWatch monitoring and observability next.** After reviewing your study plan, completed labs, Python implementations and proposed immutable bronze architecture, I think you're at an excellent point to introduce monitoring.
+
+In fact, you've progressed further than your December 20 study plan anticipated. You've already begun exploring some of the material originally scheduled for Sessions 5 and beyond.
+
+I've organized this reading around your actual FRED pipeline, with the intention that we can follow it with an interactive, hands-on lab similar to your previous two sessions.
+
+# A review of your progress
+
+Your [December 20 study plan](../study-plans/20261220-study-plan-lambda-fred-data-lake.qmd) proposed the following five research sessions.
+
+| Session | Topic | My assessment |
+|---|---|---|
+| 1 | Lambda layers | ✅ Completed |
+| 2 | S3 event notifications | ✅ Completed |
+| 3 | CloudWatch monitoring and alarms | **Recommended next** |
+| 4 | Error handling and recovery | Ready after monitoring |
+| 5 | S3 data lake organization | Already underway |
+
+## What you've accomplished
+
+### Session 1 — Lambda layers
+
+Your [December 22 deployment lab](../archive/lambda/20261222-fred-lambda-layer-deployment-and-rollback.qmd) went beyond simply attaching a layer to a Lambda function.
+
+You've explored:
+
+- Python dependency management with `uv`.
+- Linux-compatible deployment packages.
+- Lambda execution environments.
+- Layer versioning and rollback.
+- Python's module search path.
+- Separation of application code from dependencies.
+- Isolation of experimental resources from scheduled workloads.
+
+### Session 2 — Event-driven data engineering
+
+Your [December 24 bronze-to-silver lab](20261224-lab-fred-s3-event-driven-bronze-to-silver.qmd) is particularly significant.
+
+You've built and tested this architecture.
+
+```text
+                Manual invocation
+                        │
+                        ▼
+FRED API ───► fred-download-layer-test ◄── Parameter Store
+                        │
+                        ▼
+                  S3 Bronze
+                   DGS10.csv
+                        │
+                        │ ObjectCreated
+                        ▼
+             fred-transform-layer-test
+                        │
+                        ▼
+                  S3 Silver
+                 DGS10.parquet
+```
+
+You also independently reconciled the output.
+
+| Measurement | Result |
+|---|---:|
+| Bronze observations | 16,951 |
+| Blank yields removed | 723 |
+| Silver observations | 16,228 |
+| Unexplained differences | 0 |
+| CSV size | 268,121 bytes |
+| Parquet size | 123,671 bytes |
+| Storage reduction | 53.87% |
+
+You've already introduced Parquet, PyArrow, schema validation, data cleansing and reconciliation. Some of these topics originally appeared much later in your study plan.
+
+You are now working on a genuine, albeit small, data engineering system.
+
+## One important architectural distinction
+
+You currently have two separately demonstrated workflows.
+
+| Workflow | Trigger | Result |
+|---|---|---|
+| Original FRED ingestion | Weekdays at 4 PM Chicago time | CSV in the original test bucket |
+| Experimental bronze-to-silver pipeline | Manual ingestion invocation | Automatically generated silver Parquet file |
+
+Your [December 22 scheduled Lambda investigation](../archive/lambda/20261222-fred-scheduled-lambda-check.qmd) verified the first workflow.
+
+Your December 24 lab verified the second.
+
+Your project documentation doesn't establish that the entire bronze-to-silver pipeline is scheduled yet. We'll keep that distinction in mind when designing monitoring.
+
+## Why monitoring should come next
+
+Imagine that you connect the entire pipeline to a schedule and leave it running unattended for a month.
+
+One morning, you open a Jupyter notebook to analyze Treasury yields. The most recent observation in your silver dataset is three weeks old.
+
+What happened?
+
+- Did EventBridge Scheduler stop invoking your Lambda?
+- Did your FRED API key become invalid?
+- Did FRED become temporarily unavailable?
+- Did the ingestion Lambda time out?
+- Did an IAM policy change?
+- Did the S3 notification stop working?
+- Did the transformation Lambda fail?
+- Did FRED simply stop publishing new observations?
+
+At the moment, answering these questions would require a considerable amount of manual investigation.
+
+**The objective of Session 3 is to make your pipeline tell you when something has gone wrong and provide enough evidence to determine where it went wrong.**
+
+# What is observability?
+
+**Observability** is the ability to understand the internal state and behavior of a system by examining information it produces externally.
+
+You've already encountered observability in your Lambda experiments.
+
+For example, you've examined execution reports containing information like this.
+
+```text
+Duration: 1984.78 ms
+Billed Duration: 5172 ms
+Memory Size: 512 MB
+Max Memory Used: 260 MB
+Init Duration: 3187.13 ms
+```
+
+These measurements came from your historical transformation experiment.
+
+They allowed you to investigate questions about initialization, memory consumption, execution time and billing without inspecting the underlying AWS servers.
+
+That is particularly important in serverless computing because AWS manages the underlying infrastructure.
+
+## The three pillars of observability
+
+Traditionally, observability is organized around three types of information.
+
+| Pillar | What it contains | FRED example |
+|---|---|---|
+| Metrics | Numerical measurements over time | Lambda duration was 1,985 ms |
+| Logs | Records of individual events | Removed 723 blank yields |
+| Traces | The path and timing of a request across components | Time spent retrieving parameters, downloading FRED data and writing to S3 |
+
+Consider a financial analogy.
+
+- **Metrics** resemble a time series of daily portfolio returns.
+- **Logs** resemble a transaction ledger.
+- **Traces** resemble an investigation into the lifecycle of an individual trade, from order submission through execution and settlement.
+
+Each provides a different perspective on the same system.
+
+For this session, I recommend concentrating on metrics and logs. We can introduce distributed tracing and AWS X-Ray later.
+
+# Introducing Amazon CloudWatch
+
+Amazon CloudWatch is AWS's monitoring and observability service.
+
+It collects and organizes operational information from AWS resources and applications.
+
+You have already been using CloudWatch, primarily through the Lambda console.
+
+For your current project, the most important components are these.
+
+| Component | Purpose |
+|---|---|
+| CloudWatch Metrics | Store numerical measurements over time |
+| CloudWatch Logs | Collect application and execution logs |
+| CloudWatch Logs Insights | Search and analyze logs using a query language |
+| CloudWatch Dashboards | Display operational information visually |
+| CloudWatch Alarms | Evaluate metrics against conditions |
+| Amazon SNS | Deliver notifications, including email |
+
+Amazon SNS, or Simple Notification Service, is a separate AWS service that integrates with CloudWatch.
+
+Conceptually, your monitoring architecture will look something like this.
+
+```text
+                  Your data pipeline
+
+         Ingestion Lambda     Transformation Lambda
+                 │                     │
+                 ├──── Metrics ─────────┤
+                 │                     │
+                 ├──── Logs ────────────┤
+                 │                     │
+                 ▼                     ▼
+        ┌─────────────────────────────────────┐
+        │          Amazon CloudWatch          │
+        │                                     │
+        │   Metrics            Logs           │
+        │      │                 │            │
+        │      │           Logs Insights      │
+        │      │                 │            │
+        │      └──── Dashboards ─┘            │
+        │      │                              │
+        │    Alarms                           │
+        └──────┬──────────────────────────────┘
+               │
+               ▼
+           Amazon SNS
+               │
+               ▼
+              Email
+```
+
+The good news is that Lambda already publishes a substantial amount of monitoring information automatically.
+
+You can begin this lesson without changing either Python function.
+
+**AWS reading:** [What is Amazon CloudWatch?](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/WhatIsCloudWatch.html)
+
+# CloudWatch metrics
+
+Given your background in financial time-series data, I think you will find CloudWatch metrics particularly intuitive.
+
+A CloudWatch metric is fundamentally a time series.
+
+Consider a hypothetical series of ingestion Lambda execution durations.
+
+| Timestamp | Duration (ms) |
+|---|---:|
+| December 21, 4 PM | 11,820 |
+| December 22, 4 PM | 12,310 |
+| December 23, 4 PM | 14,590 |
+| December 24, 4 PM | 18,376 |
+| December 28, 4 PM | 27,410 |
+
+You could plot this series, calculate summary statistics and investigate unusual observations, just as you would with DGS10.
+
+The difference is that the underlying measurements describe the behavior of your infrastructure.
+
+## The anatomy of a CloudWatch metric
+
+A CloudWatch metric has several important identifying characteristics.
+
+| Concept | Example |
+|---|---|
+| Namespace | `AWS/Lambda` |
+| Metric name | `Duration` |
+| Dimension | `FunctionName` |
+| Dimension value | `fred-transform-layer-test` |
+| Timestamp | December 24, 2026 |
+| Value | 1,984.78 |
+| Unit | Milliseconds |
+
+### Namespaces
+
+A namespace groups related metrics.
+
+AWS services publish metrics under their own namespaces.
+
+| Namespace | Service |
+|---|---|
+| `AWS/Lambda` | Lambda |
+| `AWS/S3` | Simple Storage Service |
+| `AWS/EC2` | Elastic Compute Cloud |
+| `AWS/Scheduler` | EventBridge Scheduler |
+| `AWS/SQS` | Simple Queue Service |
+
+You can also publish application-specific metrics under your own namespace.
+
+For example, we could eventually create a namespace called `FredDataLake`.
+
+### Dimensions
+
+A dimension is a name-value pair that helps identify a particular metric time series.
+
+Suppose you have two Lambda functions.
+
+```text
+fred-download-layer-test
+fred-transform-layer-test
+```
+
+Both publish a metric named `Duration`.
+
+We distinguish them using the `FunctionName` dimension.
+
+```text
+AWS/Lambda
+    └── Duration
+          ├── FunctionName = fred-download-layer-test
+          └── FunctionName = fred-transform-layer-test
+```
+
+This is roughly analogous to distinguishing `DGS10` from `DGS2` in a database of Treasury yields.
+
+The metric name tells us what we're measuring. The dimension tells us which resource the measurement describes.
+
+## Statistics and periods
+
+CloudWatch aggregates measurements over intervals called **periods**.
+
+Common periods include one minute, five minutes and one hour.
+
+Suppose a Lambda function executes five times during a particular minute.
+
+```text
+Execution durations in milliseconds
+
+100
+120
+110
+150
+920
+```
+
+CloudWatch can summarize these measurements.
+
+| Statistic | Result |
+|---|---:|
+| SampleCount | 5 |
+| Sum | 1,400 ms |
+| Average | 280 ms |
+| Minimum | 100 ms |
+| Maximum | 920 ms |
+
+Which statistic should you use?
+
+That depends on the question you're asking.
+
+If you're investigating unusually slow executions, the maximum is useful.
+
+If you're investigating total invocation counts, the sum is useful.
+
+If you're investigating typical performance across thousands of executions, percentiles such as p95 and p99 become useful.
+
+A **95th percentile**, or p95, describes the value at or below which approximately 95% of measurements fall.
+
+For your current pipeline, which runs infrequently, I would begin with individual observations and maximum duration. With only a handful of executions, percentiles provide limited additional insight.
+
+**AWS reading:** [Amazon CloudWatch concepts](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/cloudwatch_concepts.html)
+
+# The Lambda metrics you should learn first
+
+Lambda automatically publishes several useful metrics.
+
+I recommend concentrating on the following six.
+
+| Metric | Recommended statistic | Question |
+|---|---|---|
+| `Invocations` | Sum | Did my function execute? |
+| `Errors` | Sum | Did an execution fail? |
+| `Duration` | Maximum | How long did execution take? |
+| `Throttles` | Sum | Was an invocation rejected because of concurrency limits? |
+| `ConcurrentExecutions` | Maximum | How many executions ran simultaneously? |
+| `AsyncEventAge` | Maximum | How long did an asynchronous event wait before execution? |
+
+## Invocations
+
+The `Invocations` metric measures how many times Lambda executed your function code.
+
+A successful execution increments this metric.
+
+An execution that raises an exception also increments this metric.
+
+An invocation request rejected through throttling does not.
+
+Consider the following hypothetical results for your scheduled ingestion function.
+
+| Day | Invocations | Errors |
+|---|---:|---:|
+| Monday | 1 | 0 |
+| Tuesday | 1 | 0 |
+| Wednesday | 1 | 1 |
+| Thursday | No data | No data |
+| Friday | 1 | 0 |
+
+Wednesday indicates that the function executed and failed.
+
+Thursday requires a different investigation. Perhaps the schedule was disabled, delivery failed, or monitoring data was unavailable.
+
+This distinction becomes important when we design alarms.
+
+## Errors
+
+The `Errors` metric counts function executions that end in an error, including unhandled exceptions and timeouts.
+
+Look at this code from your current ingestion function.
+
+```python
+if data.dropna().empty:
+    raise ValueError(
+        "No usable DGS10 observations; leaving bronze unchanged"
+    )
+```
+
+This is already a useful monitoring design decision.
+
+If FRED returns a dataset with no usable observations, the exception propagates to Lambda, which can record the execution as a failure.
+
+Now consider a different implementation.
+
+```python
+try:
+    data = download_series()
+except Exception:
+    return {
+        "status_code": 500,
+        "message": "Download failed",
+    }
+```
+
+There is a subtle problem here.
+
+From Python's perspective, this function returned normally. Lambda generally considers the execution successful even though the returned dictionary contains `500`.
+
+CloudWatch's `Errors` metric may remain zero.
+
+A better approach for your background processing Lambda would be to record safe diagnostic information and propagate the exception.
+
+```python
+try:
+    data = download_series()
+except Exception as exc:
+    print(json.dumps({
+        "event": "download_failed",
+        "series_id": "DGS10",
+        "error_type": type(exc).__name__,
+    }))
+    raise
+```
+
+The final `raise` propagates the original exception.
+
+This is one of the connections between monitoring and your upcoming error-handling session. We would also review exceptions for sensitive information before adopting this pattern, particularly because FRED requests involve an API key.
+
+## Duration
+
+Your December 24 experiment produced these measurements.
+
+| Measurement | Ingestion | Transformation |
+|---|---:|---:|
+| Initialization | 114.86 ms | 3,187.13 ms |
+| Handler duration | 18,375.55 ms | 1,984.78 ms |
+| Billed duration | 18,491 ms | 5,172 ms |
+| Allocated memory | 512 MB | 512 MB |
+| Maximum memory used | 189 MB | 260 MB |
+
+There are several interesting research questions here.
+
+- Why does ingestion take approximately 18 seconds?
+- How much of that time is spent communicating with FRED?
+- How much time does pandas spend constructing the CSV?
+- How much time is spent uploading to S3?
+- Why is transformation initialization relatively expensive?
+- How variable are these measurements across runs?
+
+The standard Lambda `Duration` metric measures function execution time and excludes cold-start initialization. The execution report lets you examine initialization and billed duration separately.
+
+Your ingestion function also imports dependencies inside functions, while your transformation imports several large libraries at module scope. This affects where import time appears in your measurements.
+
+Later in this lesson, we'll see how application logging can help isolate individual operations.
+
+## Throttles and concurrency
+
+Suppose you expand your ingestion system to download 100 FRED series simultaneously.
+
+AWS may run many Lambda execution environments in parallel.
+
+**Concurrency** measures the number of function executions happening at the same time.
+
+If there is insufficient available concurrency, Lambda can throttle invocation requests.
+
+```text
+100 incoming requests
+          │
+          ▼
+  Available concurrency
+          │
+     ┌────┴────┐
+     ▼         ▼
+  Executed   Throttled
+```
+
+The precise retry behavior depends on the invocation mechanism.
+
+Your current daily pipeline is unlikely to place significant pressure on concurrency limits. Nevertheless, understanding this metric will become useful when you generalize ingestion across multiple series.
+
+## AsyncEventAge
+
+This metric is particularly relevant to Session 2.
+
+Your bronze bucket invokes the transformation Lambda asynchronously.
+
+An asynchronous invocation allows the originating service to submit an event without waiting for the function to finish processing it.
+
+The event may wait in Lambda's internal queue before execution begins.
+
+`AsyncEventAge` measures that waiting time.
+
+Imagine the bronze CSV is written at 4 PM, but the transformation does not begin until 4:15 PM.
+
+Even if the transformation itself takes only two seconds, your dataset has experienced a substantial processing delay.
+
+This metric can help identify such problems.
+
+**AWS reading:** [Types of metrics for Lambda functions](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-metrics-types.html) and [Asynchronous Lambda invocation](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async.html).
+
+# CloudWatch Logs
+
+Metrics tell you that something happened. Logs help you investigate the circumstances surrounding it.
+
+Lambda normally sends execution and application logs to CloudWatch Logs when its execution role has the necessary permissions.
+
+## Log groups and log streams
+
+CloudWatch Logs organizes information hierarchically.
+
+```text
+CloudWatch Logs
+│
+├── /aws/lambda/fred-download-layer-test
+│       │
+│       ├── Log stream A
+│       ├── Log stream B
+│       └── Log stream C
+│
+└── /aws/lambda/fred-transform-layer-test
+        │
+        ├── Log stream D
+        └── Log stream E
+```
+
+A **log group** is a collection of related log streams with shared management settings.
+
+A **log stream** is a sequence of log events from a particular source. Lambda commonly creates a stream for an execution environment, which can handle multiple invocations.
+
+A **log event** is an individual timestamped record.
+
+This means a single Lambda invocation does not necessarily have its own log stream.
+
+Lambda assigns each invocation a request ID, which helps identify the records belonging to that execution.
+
+## System logs versus application logs
+
+Lambda produces system records such as these.
+
+```text
+START RequestId: ...
+END RequestId: ...
+REPORT RequestId: ...
+```
+
+These provide infrastructure and execution information.
+
+You can supplement them with application logs.
+
+```python
+print("Downloaded DGS10 from FRED")
+print("Removed 723 blank yields")
+print("Successfully wrote Parquet file")
+```
+
+Application logs describe what your particular program accomplished.
+
+The Lambda service understands things like execution duration and memory consumption. It has no inherent understanding of Treasury yields, missing observations or the purpose of your Parquet file.
+
+You must supply that information.
+
+**AWS reading:** [Log and monitor Python Lambda functions](https://docs.aws.amazon.com/lambda/latest/dg/python-logging.html).
+
+# Structured logging
+
+This is where your existing Python implementation gives you a head start.
+
+In your [transformation Lambda](../../examples/lambda/20261224-s3-triggered-lambda/lambda_function.py), you already have the following code.
+
+```python
+print(json.dumps({
+    "event": record["eventName"],
+    "source": f"s3://{BRONZE}/{key}",
+    "destination": f"s3://{target}/{output_key}",
+    "rows_in": rows_in,
+    "rows_out": rows_out,
+    "bytes_in": len(raw),
+    "bytes_out": len(body),
+}))
+```
+
+This is an example of **structured logging**.
+
+Instead of writing a sentence that a human must interpret, you write a collection of named fields that a human or computer can analyze.
+
+Using your historical experiment's measurements, the resulting record would look approximately like this.
+
+```json
+{
+  "event": "ObjectCreated:Put",
+  "source": "s3://pritamdalal-data-lake-bronze/fred/event-test/DGS10.csv",
+  "destination": "s3://pritamdalal-data-lake-silver/fred/event-test/DGS10.parquet",
+  "rows_in": 16951,
+  "rows_out": 16228,
+  "bytes_in": 268121,
+  "bytes_out": 123671
+}
+```
+
+Imagine having one of these records for every trading day over the next five years.
+
+You could investigate:
+
+- How rapidly is the size of the dataset increasing?
+- How many observations were removed during each transformation?
+- Has the compression ratio changed?
+- Did the number of valid observations ever decline unexpectedly?
+- Which source file produced a particular silver dataset?
+
+You have effectively created another dataset describing the behavior of your data pipeline.
+
+## An improvement to your ingestion function
+
+Your current [ingestion Lambda](../../examples/lambda/20261224-s3-triggered-lambda/download_fred_lambda_function.py) returns this useful summary.
+
+```python
+return {
+    "status_code": response["ResponseMetadata"]["HTTPStatusCode"],
+    "series_id": SERIES_ID,
+    "observations": len(data),
+    "nonblank_yields": int(data.count()),
+    "bytes": len(body),
+    "s3_uri": f"s3://{bucket}/{key}",
+}
+```
+
+However, returning a Python dictionary does not automatically create an application log containing those fields.
+
+The caller of a synchronous invocation can receive the result. During unattended asynchronous execution, you should explicitly log the information you want to retain.
+
+For Session 3, I would propose extending your existing implementation along these lines.
+
+```python
+import json
+
+# Construct the summary after S3 confirms the write.
+summary = {
+    "event": "ingestion_completed",
+    "request_id": context.aws_request_id,
+    "status_code": response["ResponseMetadata"]["HTTPStatusCode"],
+    "series_id": SERIES_ID,
+    "observations": len(data),
+    "nonblank_yields": int(data.count()),
+    "blank_yields": int(data.isna().sum()),
+    "latest_observation": (
+        data.dropna().index.max().date().isoformat()
+    ),
+    "bytes": len(body),
+    "s3_uri": f"s3://{bucket}/{key}",
+}
+
+# Preserve the result in CloudWatch Logs.
+print(json.dumps(summary))
+
+# Also return it to synchronous callers.
+return summary
+```
+
+Here, `context.aws_request_id` identifies the particular Lambda invocation.
+
+The `isoformat()` method converts a date into a standardized string such as `2026-12-22`, which JSON can represent directly.
+
+Notice that we determine the latest observation using `data.dropna()`. A more recent date containing a blank yield should not be mistaken for a new usable observation.
+
+This is illustrative code for the future lab. I haven't modified your existing implementation.
+
+## Recording the duration of individual operations
+
+Suppose you want to investigate why ingestion takes 18 seconds.
+
+Python's `time.perf_counter()` allows you to measure elapsed time.
+
+```python
+import time
+
+start = time.perf_counter()
+
+data = download_series()
+
+download_ms = (time.perf_counter() - start) * 1_000
+```
+
+`perf_counter()` provides a high-resolution clock suitable for measuring elapsed durations.
+
+You could repeat this pattern around each operation and produce a structured record resembling the following hypothetical example.
+
+```json
+{
+  "event": "ingestion_completed",
+  "series_id": "DGS10",
+  "download_ms": 16450,
+  "csv_conversion_ms": 820,
+  "s3_upload_ms": 310,
+  "observations": 16951,
+  "latest_observation": "2026-12-22"
+}
+```
+
+We could then investigate whether increasing Lambda memory is likely to improve ingestion performance.
+
+If almost all the time is spent waiting for a remote API, additional CPU capacity may have limited benefit.
+
+Your current `download_series()` function also retrieves the API key and imports dependencies, so its measured duration would include those operations unless we instrument them separately.
+
+## What should never go into your logs?
+
+Avoid logging:
+
+- Your FRED API key.
+- AWS credentials.
+- Decrypted Parameter Store values.
+- Request URLs containing API keys.
+- Complete environment variable dictionaries.
+- Large, unnecessary copies of your financial datasets.
+
+Treat logs as another persistent data store that requires appropriate access controls and retention policies.
+
+# CloudWatch Logs Insights
+
+I suspect this will be one of your favorite parts of Session 3.
+
+CloudWatch Logs Insights provides a query language for analyzing log records.
+
+It allows you to ask questions about your application without downloading all the logs and loading them into pandas.
+
+CloudWatch can automatically discover fields in JSON log events, including your structured transformation records.
+
+The following examples use CloudWatch Logs Insights QL.
+
+## Retrieve recent log records
+
+```text
+fields @timestamp, @message
+| sort @timestamp desc
+| limit 20
+```
+
+The `@` prefix identifies fields provided by CloudWatch.
+
+The pipe character passes the results of one command to the next.
+
+Conceptually, this is similar to chaining operations in pandas.
+
+## Examine your historical transformations
+
+You should be able to use the following query against your transformation log group, provided the relevant records remain available and the JSON fields were discovered.
+
+```text
+fields @timestamp, source, rows_in, rows_out,
+       bytes_in, bytes_out
+| filter ispresent(rows_out)
+| sort @timestamp desc
+| limit 20
+```
+
+An illustrative result based on your completed experiment would be:
+
+| Date | rows_in | rows_out | bytes_in | bytes_out |
+|---|---:|---:|---:|---:|
+| Dec 24 | 16,951 | 16,228 | 268,121 | 123,671 |
+
+This is useful because you can begin analyzing application-level behavior using code you've already deployed.
+
+## Calculate the number of excluded observations
+
+```text
+fields @timestamp, rows_in, rows_out,
+       rows_in - rows_out as excluded_rows
+| filter ispresent(rows_out)
+| sort @timestamp desc
+```
+
+For your historical transformation:
+
+```text
+16,951 - 16,228 = 723
+```
+
+Your transformation currently excludes blank yields and raises exceptions for several other invalid inputs. If you later add more filtering rules, recording separate counts for each reason would become valuable.
+
+## Calculate storage reduction
+
+```text
+fields @timestamp, bytes_in, bytes_out,
+       100 * (1 - bytes_out / bytes_in) as reduction_pct
+| filter bytes_in > 0 and ispresent(bytes_out)
+| sort @timestamp desc
+```
+
+This lets you track changes in the storage reduction achieved by your transformation.
+
+As you correctly observed in your December 24 lab, this statistic combines several effects, including record filtering, schema changes, file format and compression.
+
+## Investigate Lambda performance
+
+Lambda's execution reports contain several automatically discovered fields.
+
+```text
+filter @type = "REPORT"
+| fields @timestamp, @requestId, @duration,
+         @billedDuration, @maxMemoryUsed
+| sort @timestamp desc
+| limit 20
+```
+
+You can also calculate summary statistics.
+
+```text
+filter @type = "REPORT"
+| stats count(*) as executions,
+        avg(@duration) as average_ms,
+        max(@duration) as maximum_ms,
+        max(@maxMemoryUsed) / 1024 / 1024 as peak_mb
+  by bin(1d)
+```
+
+The `bin(1d)` expression groups observations into daily intervals.
+
+This is conceptually similar to a pandas `groupby()` or time-series resampling operation. Keep the time zone in mind when comparing daily groups against your Chicago schedule.
+
+## Investigate failures
+
+```text
+fields @timestamp, @requestId, @message
+| filter @message like /ERROR|Exception|Traceback|Task timed out/
+| sort @timestamp desc
+| limit 50
+```
+
+This is a useful initial diagnostic query. Text searches can miss failures or match harmless messages, so retain the Lambda error metric as an independent signal.
+
+**AWS reading:**
+
+- [Supported logs and discovered fields](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CWL_AnalyzeLogData-discoverable-fields.html)
+- [CloudWatch Logs Insights query syntax](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CWL_QuerySyntax.html)
+- [Example CloudWatch Logs Insights queries](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CWL_QuerySyntax-examples.html)
+
+# Building a CloudWatch dashboard
+
+Once you've accumulated metrics and logs, you can bring them together in a dashboard.
+
+A dashboard is a collection of visual components called **widgets**.
+
+A widget might display a time-series graph, numerical statistic, alarm status, text or the results of a log query.
+
+For your project, I would create a dashboard named `FRED-Data-Lake`.
+
+Here is a conceptual design.
+
+```text
+┌─────────────────────────────────────────────────────────┐
+│                   FRED DATA LAKE                        │
+├────────────────────────────┬────────────────────────────┤
+│                            │                            │
+│   Ingestion invocations    │ Transformation invocations │
+│                            │                            │
+├────────────────────────────┼────────────────────────────┤
+│                            │                            │
+│   Ingestion duration       │ Transformation duration    │
+│                            │                            │
+├────────────────────────────┼────────────────────────────┤
+│                            │                            │
+│   Lambda errors            │ Throttles and event age    │
+│                            │                            │
+├────────────────────────────┴────────────────────────────┤
+│                                                         │
+│             Recent successful transformations           │
+│                                                         │
+│    Date       Rows in     Rows out     Bytes out        │
+│    Dec 24      16951       16228         123671         │
+│                                                         │
+├─────────────────────────────────────────────────────────┤
+│                                                         │
+│                   Recent error logs                     │
+│                                                         │
+└─────────────────────────────────────────────────────────┘
+```
+
+Eventually, I would add another section dedicated to data quality.
+
+| Widget | Example |
+|---|---|
+| Latest valid observation | December 22, 2026 |
+| Latest successful ingestion | December 24, 2026 |
+| Latest successful transformation | December 24, 2026 |
+| Valid observations | 16,228 |
+| Excluded observations | 723 |
+| Storage reduction | 53.87% |
+
+Some of these widgets will require additional application logging or custom metrics.
+
+For your current experiment, I would initially choose a dashboard time range of seven or fourteen days. A three-hour dashboard is likely to be empty for a daily workload.
+
+I would also clearly separate your original scheduled function from your two experimental functions.
+
+**AWS reading:** [Creating a CloudWatch dashboard](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/create_dashboard.html).
+
+# CloudWatch alarms
+
+Dashboards are useful when you're looking at them.
+
+Alarms are useful when you're doing something else.
+
+A CloudWatch alarm evaluates a metric against a condition and can initiate an action when its state changes.
+
+## Alarm states
+
+A CloudWatch metric alarm has three primary states.
+
+| State | Meaning |
+|---|---|
+| `OK` | The alarm condition is not currently satisfied |
+| `ALARM` | The alarm condition is satisfied |
+| `INSUFFICIENT_DATA` | CloudWatch lacks sufficient information to determine the state |
+
+Suppose you want to receive an email whenever your transformation Lambda fails.
+
+An initial alarm configuration could look like this.
+
+| Setting | Value |
+|---|---|
+| Alarm name | `fred-transform-errors` |
+| Namespace | `AWS/Lambda` |
+| Metric | `Errors` |
+| FunctionName | `fred-transform-layer-test` |
+| Statistic | Sum |
+| Period | 5 minutes |
+| Threshold | Greater than or equal to 1 |
+| Evaluation periods | 1 |
+| Datapoints to alarm | 1 |
+| Missing data | Treat as not breaching |
+| Action | Notify an SNS topic |
+
+This configuration means that one or more function errors within a five-minute period can place the alarm into the `ALARM` state.
+
+For an educational environment, I like the sensitivity of this setting. You'll get to observe failures even when a subsequent automatic retry succeeds.
+
+In a production system with millions of invocations, you might instead monitor error rates or sustained failures to reduce unnecessary notifications.
+
+## Evaluation periods
+
+CloudWatch also supports a concept commonly called **M out of N** evaluation.
+
+Suppose you configure:
+
+- A five-minute period.
+- Three evaluation periods.
+- Two datapoints required to alarm.
+
+CloudWatch evaluates whether at least two of the three relevant periods breach the threshold.
+
+| Period | Errors | Breaching? |
+|---|---:|---|
+| 4:00–4:05 | 1 | Yes |
+| 4:05–4:10 | 0 | No |
+| 4:10–4:15 | 2 | Yes |
+
+This satisfies the alarm condition.
+
+Such configurations help distinguish persistent problems from isolated incidents.
+
+For your once-daily workload, requiring multiple breaching periods could easily hide a single failed daily execution. I would start with one out of one.
+
+## Missing data
+
+This is one of the most important concepts in the entire lesson.
+
+Suppose your transformation function runs once per weekday.
+
+During most five-minute periods, it produces no execution measurements.
+
+Does that mean something is wrong?
+
+Usually, no.
+
+CloudWatch allows you to configure how an alarm treats missing data.
+
+| Option | Interpretation |
+|---|---|
+| `notBreaching` | Treat missing measurements as healthy |
+| `breaching` | Treat missing measurements as a violation |
+| `ignore` | Retain the current alarm state |
+| `missing` | Allow insufficient data when appropriate |
+
+For an error alarm on your infrequently invoked Lambda, `notBreaching` is a reasonable starting point.
+
+However, consider what happens if someone disables your schedule.
+
+```text
+No invocations
+      ↓
+No execution errors
+      ↓
+No error alarm
+      ↓
+No updated dataset
+```
+
+Your error alarm could remain perfectly happy while your pipeline has stopped operating.
+
+We will return to this problem shortly.
+
+**AWS reading:** [Evaluating a CloudWatch alarm](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarm-evaluation.html) and [Configuring how alarms treat missing data](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarms-and-missing-data.html).
+
+# Receiving email notifications with Amazon SNS
+
+Amazon Simple Notification Service is a messaging service that introduces another important cloud computing concept.
+
+**Publish-subscribe messaging**, often abbreviated as pub/sub, allows a message producer to publish information to a topic. Interested recipients subscribe to that topic.
+
+```text
+             CloudWatch Alarm
+                    │
+                    │ Publish
+                    ▼
+          ┌───────────────────┐
+          │     SNS Topic     │
+          │ fred-data-alerts  │
+          └─────────┬─────────┘
+                    │
+          ┌─────────┼─────────┐
+          ▼         ▼         ▼
+        Email     Lambda     SQS
+```
+
+A topic provides a shared destination for messages.
+
+A subscription determines where those messages are delivered.
+
+For our first experiment, we would:
+
+1. Create a standard SNS topic called `fred-data-alerts`.
+2. Create an email subscription.
+3. Confirm the subscription through the AWS confirmation email.
+4. Configure a CloudWatch alarm to publish to the topic.
+5. Test the alert.
+6. Observe the alarm returning to `OK`.
+
+You could eventually subscribe multiple recipients or applications without changing either FRED Lambda.
+
+An important detail is that CloudWatch alarms normally execute SNS notification actions when the alarm changes state. An alarm that remains in `ALARM` does not necessarily send a new email every time another error occurs.
+
+We could also configure an email for recovery to `OK`, remembering that an error alarm returning to `OK` does not prove that a subsequent dataset was successfully produced.
+
+**AWS reading:** [CloudWatch alarm notifications](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/Notify_Users_Alarm_Changes.html) and [Amazon SNS email notifications](https://docs.aws.amazon.com/sns/latest/dg/sns-email-notifications.html).
+
+# Monitoring an entire data pipeline
+
+We've now covered the AWS monitoring tools. Let's consider how to use them as a data engineer.
+
+Imagine the eventual scheduled architecture.
+
+```text
+             EventBridge Scheduler
+                       │
+                       ▼
+                Ingestion Lambda
+                       │
+                       ▼
+                   Bronze S3
+                       │
+                       ▼
+             Transformation Lambda
+                       │
+                       ▼
+                   Silver S3
+```
+
+Each stage has its own definition of success.
+
+| Stage | Evidence of success |
+|---|---|
+| Scheduler | Attempted to invoke its target successfully |
+| Ingestion | Retrieved and validated FRED observations |
+| Bronze | Stored the expected CSV |
+| Event delivery | Submitted the relevant creation event |
+| Transformation | Read and validated the intended input |
+| Silver | Published the expected Parquet file |
+| Data quality | Produced complete, sufficiently current observations |
+
+Here are several hypothetical failure scenarios.
+
+| Scenario | Ingestion errors | Transformation errors | Current, correct silver data? |
+|---|---:|---:|---|
+| Everything works | 0 | 0 | Yes |
+| Schedule disabled | No data | No data | No |
+| Invalid FRED key | 1 | No data | No |
+| S3 notification removed | 0 | No data | No |
+| Transformation permission denied | 0 | 1 | No |
+| FRED returns unexpectedly stale observations | 0 | 0 | Possibly no |
+| Transformation silently skips the input | 0 | 0 | No |
+| Transformation processes an older snapshot | 0 | 0 | Possibly no |
+
+This illustrates a fundamental principle.
+
+**A successfully executed collection of Lambda functions does not guarantee a successful data pipeline.**
+
+We need to monitor the business outcome as well.
+
+## Monitoring EventBridge Scheduler
+
+EventBridge Scheduler publishes its own metrics under `AWS/Scheduler`.
+
+| Metric | Purpose |
+|---|---|
+| `InvocationAttemptCount` | Monitor attempts to invoke scheduled targets |
+| `TargetErrorCount` | Detect errors returned by target APIs |
+| `InvocationDroppedCount` | Detect invocations abandoned after retry exhaustion |
+
+These provide insight into schedule delivery.
+
+A successful delivery to Lambda does not guarantee that the function subsequently executed successfully. That is why both Scheduler and Lambda monitoring are useful.
+
+Also, Scheduler metrics can be grouped by schedule group. If multiple schedules share a group, its aggregate metrics may not identify the behavior of one particular schedule.
+
+**AWS reading:** [Monitoring EventBridge Scheduler with CloudWatch](https://docs.aws.amazon.com/scheduler/latest/UserGuide/monitoring-cloudwatch.html).
+
+## Detecting a missing scheduled execution
+
+Your existing scheduled function runs Monday through Friday at 4 PM Chicago time.
+
+Suppose we define the following operational expectation.
+
+> Every weekday, the scheduled CSV should be successfully refreshed by 4:30 PM Chicago time.
+
+The thirty-minute allowance is an illustrative design choice that we can revisit once we've collected more performance measurements.
+
+There are several ways to monitor this expectation.
+
+### Approach A — Alarm on missing invocations
+
+Monitor the `Invocations` metric and treat missing data as breaching.
+
+This sounds simple, but it introduces complications involving:
+
+- Weekends.
+- Time zones.
+- Daylight saving time.
+- Alignment of CloudWatch evaluation periods.
+- Manual invocations that can obscure a missing scheduled execution.
+
+### Approach B — Publish a success metric
+
+After a successful ingestion, publish a custom metric called `IngestionSuccess` with a value of `1`.
+
+This is sometimes called a **heartbeat**, a periodic signal indicating that a process is operating.
+
+You still need to design the monitoring window around the expected schedule.
+
+### Approach C — Independently verify the output
+
+Create a separate monitoring Lambda that runs at 4:30 PM each weekday.
+
+```text
+4:00 PM
+    Scheduled ingestion
+             │
+             ▼
+       Expected S3 object
+
+4:30 PM
+    Monitoring Lambda
+             │
+             ├── Inspect S3 object metadata
+             ├── Validate expected refresh
+             └── Report success or failure
+```
+
+The monitoring Lambda could use S3's `head_object` operation to inspect the object's `LastModified` timestamp and size without downloading its contents.
+
+You have already performed essentially this investigation manually in your December 22 scheduled Lambda research.
+
+For your eventually scheduled bronze-to-silver pipeline, the independent check could verify the silver dataset and its associated source information.
+
+I particularly like this approach for your learning project because it reinforces concepts you've already studied.
+
+The trade-off is that the monitoring function becomes another component requiring permissions and monitoring. A timestamp check also cannot establish that the correct data was written, and a manual overwrite could satisfy a simple timestamp test.
+
+I would treat this as an advanced exercise toward the end of Session 3.
+
+# Data quality monitoring
+
+This is the part of the lesson that most directly connects AWS engineering with your financial research.
+
+Your December 24 experiment produced the following observation.
+
+| Property | Value |
+|---|---|
+| Ingestion date | December 24, 2026 |
+| Latest valid DGS10 observation | December 22, 2026 |
+| Latest valid yield | 5.02% |
+
+Was your pipeline functioning correctly?
+
+Your independent reconciliation showed that the valid observations in your downloaded bronze and silver files matched.
+
+However, that evidence alone doesn't tell us whether FRED should have supplied a more recent observation.
+
+To answer that question, we need to distinguish several concepts.
+
+## Processing freshness versus data freshness
+
+**Processing freshness** describes how recently your system successfully processed data.
+
+**Data freshness** describes how recently the underlying source supplied a valid observation.
+
+For example:
+
+| Scenario | Last processed | Latest observation |
+|---|---|---|
+| A | December 24 | December 22 |
+| B | December 24 | November 30 |
+| C | December 10 | December 10 |
+
+Scenario A may be perfectly reasonable.
+
+Scenario B deserves investigation even though the pipeline executed successfully.
+
+Scenario C suggests that processing itself may have stopped.
+
+For financial time series, weekends, market holidays, publication delays and series-specific release calendars are important.
+
+A rule requiring today's observation every weekday would produce misleading alerts for some datasets.
+
+## Data quality dimensions
+
+Here are the dimensions I would eventually monitor in your data lake.
+
+| Dimension | Question |
+|---|---|
+| Freshness | Is the latest observation sufficiently recent? |
+| Completeness | Are expected observations present? |
+| Validity | Can dates and yields be interpreted correctly? |
+| Uniqueness | Are observation dates duplicated unexpectedly? |
+| Consistency | Does silver agree with bronze? |
+| Volume | Has the number of records changed unexpectedly? |
+| Lineage | Can we determine which source produced the output? |
+
+Your existing [transformation implementation](../../examples/lambda/20261224-s3-triggered-lambda/transform.py) already addresses several of these.
+
+It checks:
+
+- Expected column names.
+- Valid observation dates.
+- Missing dates.
+- Nonblank yields.
+- Numeric conversion.
+- Finite numeric values.
+- Presence of usable observations.
+
+It also sorts the output chronologically.
+
+Some additional checks worth considering are duplicate observation dates, unexpected declines in row counts, future observation dates and unusually old observations.
+
+I would avoid simplistic rules that assume yields must always be positive or must remain within a historically observed range. Financial data can behave in surprising ways.
+
+## Reconciliation as a monitoring tool
+
+Your December 24 reconciliation established the following relationship.
+
+$$
+N_{\text{bronze}} = N_{\text{silver}} + N_{\text{blank}}
+$$
+
+For your historical dataset:
+
+$$
+16{,}951 = 16{,}228 + 723
+$$
+
+This is an example of a **data quality invariant**, a relationship that should remain true under defined transformation rules.
+
+If a future transformation produces:
+
+$$
+16{,}951 \ne 15{,}900 + 723
+$$
+
+then 328 observations are unexplained.
+
+That is worth investigating immediately.
+
+Of course, equality of row counts alone cannot prove that all values are correct. Your separate comparison of each date and yield is a stronger check.
+
+I would retain that independent reconciliation mechanism as your pipeline develops.
+
+# Custom CloudWatch metrics
+
+AWS knows how long your Lambda ran. You know how many valid observations it processed.
+
+Custom metrics allow you to bring your application-specific knowledge into CloudWatch.
+
+Imagine creating the following metrics under a namespace called `FredDataLake`.
+
+| Metric | Example value | Unit |
+|---|---:|---|
+| `BronzeRows` | 16,951 | Count |
+| `SilverRows` | 16,228 | Count |
+| `BlankYields` | 723 | Count |
+| `BronzeBytes` | 268,121 | Bytes |
+| `SilverBytes` | 123,671 | Bytes |
+| `ObservationAgeDays` | 2 | Count |
+| `TransformationSuccess` | 1 | Count |
+| `ReconciliationFailures` | 0 | Count |
+
+You could add a dimension called `SeriesId`.
+
+```text
+FredDataLake
+    │
+    ├── SilverRows
+    │      ├── SeriesId = DGS10
+    │      └── SeriesId = DGS2
+    │
+    └── ObservationAgeDays
+           ├── SeriesId = DGS10
+           └── SeriesId = DGS2
+```
+
+This would let you compare the quality and behavior of different financial time series.
+
+There are three approaches worth learning.
+
+## Option 1 — Publish metrics directly with boto3
+
+For illustration, your transformation Lambda could publish a metric like this.
+
+```python
+import boto3
+
+
+def publish_silver_rows(series_id, rows_out):
+    cloudwatch = boto3.client("cloudwatch")
+
+    cloudwatch.put_metric_data(
+        Namespace="FredDataLake",
+        MetricData=[
+            {
+                "MetricName": "SilverRows",
+                "Dimensions": [
+                    {
+                        "Name": "SeriesId",
+                        "Value": series_id,
+                    }
+                ],
+                "Value": rows_out,
+                "Unit": "Count",
+            }
+        ],
+    )
+```
+
+This approach is explicit and relatively easy to understand.
+
+It requires additional IAM authorization and introduces another network request. We would need to decide how a monitoring request failure should affect an otherwise successful data transformation.
+
+## Option 2 — CloudWatch Logs metric filters
+
+A metric filter searches incoming logs for specified patterns and turns matching records into numerical measurements.
+
+Your existing structured logs are an excellent starting point.
+
+Conceptually, we could configure a filter that matches records containing `rows_out` and extracts its value.
+
+```text
+Structured application log
+          │
+          ▼
+      Metric filter
+          │
+          ▼
+   SilverRows metric
+          │
+          ▼
+    Dashboard or alarm
+```
+
+This approach allows us to experiment with custom metrics while keeping metric publication logic outside your Python handler.
+
+Metric filters operate on newly ingested matching logs. Creating a filter today does not automatically reconstruct metrics from previous log records.
+
+## Option 3 — Embedded Metric Format
+
+CloudWatch Embedded Metric Format, commonly called EMF, allows applications to include specially formatted metric definitions and values in structured log records.
+
+CloudWatch extracts those measurements automatically.
+
+This becomes attractive when you want a consistent approach to structured logging and application metrics.
+
+For this session, I recommend starting with metric filters. We can study EMF and AWS Lambda Powertools when your observability requirements become more sophisticated.
+
+### A design caution about dimensions
+
+Avoid using unique identifiers such as Lambda request IDs as custom metric dimensions.
+
+Each unique combination of metric name and dimensions can create a separate metric time series, potentially increasing costs substantially.
+
+Keep request IDs in logs.
+
+Use stable, reasonably bounded dimensions such as `SeriesId` and `Environment` for metrics.
+
+**AWS reading:**
+
+- [Publishing custom metrics](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/publishingMetrics.html)
+- [Creating metrics from log events using filters](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/MonitoringLogData.html)
+- [CloudWatch Embedded Metric Format](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format.html)
+
+# Connecting events across Lambda functions
+
+There is one more concept I would introduce before finishing this session.
+
+Suppose you examine your ingestion Lambda's logs and find:
+
+```json
+{
+  "request_id": "ingestion-123",
+  "series_id": "DGS10",
+  "observations": 16951
+}
+```
+
+Then you examine the transformation Lambda's logs and find:
+
+```json
+{
+  "request_id": "transformation-456",
+  "series_id": "DGS10",
+  "rows_out": 16228
+}
+```
+
+How do you establish that these two records belong to the same pipeline execution?
+
+Each Lambda invocation has its own request ID.
+
+A **correlation ID** is an identifier that connects related operations across multiple components.
+
+For example, we could generate a unique `run_id` during ingestion and preserve it as S3 object metadata.
+
+```text
+Ingestion Lambda
+    run_id = abc123
+          │
+          ▼
+Bronze CSV
+    metadata: run-id = abc123
+          │
+          ▼
+Transformation Lambda
+    run_id = abc123
+          │
+          ▼
+Silver Parquet
+    source_run_id = abc123
+```
+
+Both Lambda functions could then include that common identifier in their logs.
+
+We could search across the two log groups.
+
+```text
+fields @timestamp, @log, event, run_id
+| filter run_id = "abc123"
+| sort @timestamp asc
+```
+
+This would give us a chronological record of a particular ingestion and transformation.
+
+There is an important complication in your existing architecture.
+
+Your transformation currently reads the latest object at the specified bronze key.
+
+```python
+response = s3.get_object(Bucket=BRONZE, Key=key)
+```
+
+Suppose two writes occur before the first event is processed. The earlier notification could cause your transformation to read the newer object, including its metadata.
+
+A correlation ID alone does not solve that problem.
+
+This is where your proposed [immutable bronze and current silver lab](../study-plans/20261224-lab-immutable-bronze-current-silver.qmd) fits beautifully into the learning sequence.
+
+Immutable source objects or appropriately versioned reads would allow you to identify exactly which input was processed.
+
+That is the beginning of **data lineage**, the ability to trace a dataset back through the transformations and source data that produced it.
+
+**AWS reading:** [S3 event notification message structure](https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-content-structure.html).
+
+# CloudWatch costs and resource management
+
+Observability itself consumes resources.
+
+As your project grows, you should become familiar with the factors that influence CloudWatch costs.
+
+| Resource | Potential cost driver |
+|---|---|
+| CloudWatch Logs | Volume of log data ingested and retained |
+| Logs Insights | Volume of data scanned |
+| Custom metrics | Number of distinct metric time series |
+| Dashboards | Number of dashboards and usage |
+| Alarms | Number and type of monitored metrics |
+| SNS | Messaging and delivery usage |
+
+For your learning project, I would adopt the following habits.
+
+- Start with AWS-provided metrics.
+- Introduce a small number of custom metrics.
+- Restrict Logs Insights queries to relevant log groups and time ranges.
+- Configure an intentional log retention period.
+- Avoid logging entire CSV files.
+- Remove experimental alarms and dashboards when they are no longer useful.
+- Review CloudWatch usage in your AWS billing console.
+
+For experimental Lambda log groups, a 30-day retention period would be a reasonable starting point if you don't require older records. Preserve any historical evidence you want before shortening an existing retention period.
+
+I would keep long-term financial datasets in S3 using your data lake retention strategy. Operational execution logs have a different purpose and can follow a different retention policy.
+
+**AWS reference:** [Amazon CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/).
+
+# Proposed hands-on lab for Session 3
+
+I would organize our practical session into the following exercises, using your existing resources in `us-east-1` as the starting point described in your notes.
+
+We can work through them interactively, one checkpoint at a time, just as we did with your previous labs.
+
+## Part A — Explore existing monitoring information {.unnumbered}
+
+### Exercise 1. Explore Lambda metrics {.unnumbered}
+
+Locate the standard metrics for:
+
+- Your original scheduled ingestion function.
+- `fred-download-layer-test`.
+- `fred-transform-layer-test`.
+
+Compare their invocation counts, errors, durations and throttles.
+
+**Learning objective:** Understand namespaces, dimensions, statistics and time periods.
+
+### Exercise 2. Explore CloudWatch Logs {.unnumbered}
+
+Locate the two experimental log groups.
+
+Identify:
+
+- Log streams.
+- Individual request IDs.
+- Cold starts.
+- Handler durations.
+- Maximum memory consumption.
+- Structured transformation records.
+
+**Learning objective:** Understand how Lambda executions are represented in CloudWatch Logs.
+
+### Exercise 3. Query existing transformation logs {.unnumbered}
+
+Use Logs Insights to reproduce as many of your December 24 results as the retained logs permit.
+
+Calculate:
+
+- Input rows.
+- Output rows.
+- Excluded rows.
+- Input bytes.
+- Output bytes.
+- Storage reduction.
+
+**Learning objective:** Analyze operational data using a query language.
+
+## Part B — Improve application observability {.unnumbered}
+
+### Exercise 4. Extend structured logging {.unnumbered}
+
+Update the experimental ingestion and transformation handlers to produce consistent structured records.
+
+I would initially target these fields.
+
+| Field | Ingestion | Transformation |
+|---|:---:|:---:|
+| `event` | ✓ | ✓ |
+| `request_id` | ✓ | ✓ |
+| `series_id` | ✓ | ✓ |
+| `latest_observation` | ✓ | ✓ |
+| `rows_in` | | ✓ |
+| `rows_out` | ✓ | ✓ |
+| `bytes_out` | ✓ | ✓ |
+| `duration_ms` | ✓ | ✓ |
+| `source` | ✓ | ✓ |
+| `destination` | ✓ | ✓ |
+
+We'll preserve and extend your existing offline tests.
+
+**Learning objective:** Design operational information that can be queried consistently across functions.
+
+### Exercise 5. Instrument individual operations {.unnumbered}
+
+Measure time spent on:
+
+- Parameter Store retrieval.
+- FRED API communication.
+- CSV generation.
+- S3 downloads and uploads.
+- pandas transformation.
+- Parquet serialization.
+
+**Learning objective:** Investigate performance using measurements.
+
+## Part C — Dashboards and alarms {.unnumbered}
+
+### Exercise 6. Build a dashboard {.unnumbered}
+
+Create the `FRED-Data-Lake` dashboard.
+
+Include standard Lambda metrics, transformation results and recent error records.
+
+### Exercise 7. Configure email alerts {.unnumbered}
+
+Create and confirm an SNS email subscription.
+
+Configure Lambda error alarms for both experimental functions.
+
+### Exercise 8. Conduct a controlled failure experiment {.unnumbered}
+
+Using an isolated test invocation or test resource, deliberately produce a predictable validation failure.
+
+Observe:
+
+1. The Python exception.
+2. The Lambda execution report.
+3. The CloudWatch error metric.
+4. The alarm state transition.
+5. The SNS email notification.
+6. A subsequent successful invocation.
+7. The alarm's return to `OK`.
+
+We should preserve your existing historical data and original schedule during this experiment.
+
+The purpose of this exercise is to observe and diagnose failure. We can investigate retry behavior and recovery mechanisms in greater depth during Session 4.
+
+## Part D — Data quality monitoring {.unnumbered}
+
+### Exercise 9. Create a custom metric {.unnumbered}
+
+Use a CloudWatch Logs metric filter to extract the silver row count from new structured transformation logs.
+
+Graph the resulting metric on the dashboard.
+
+### Exercise 10. Design a missing-run detection mechanism {.unnumbered}
+
+Return to your original scheduled ingestion function.
+
+Investigate how to detect a missed weekday refresh and how to distinguish it from a legitimate weekend.
+
+Then design a similar check for the eventual scheduled bronze-to-silver workflow.
+
+# Questions to test your understanding
+
+Before beginning the practical session, I would encourage you to think through these questions.
+
+1. What is the difference between a CloudWatch metric and a log event?
+
+2. Why would you use `Sum` for Lambda errors and `Maximum` for duration?
+
+3. Can a Lambda function return a dictionary containing an HTTP status code of 500 while CloudWatch records zero Lambda errors?
+
+4. Why might your transformation Lambda receive zero invocations even though ingestion completed successfully?
+
+5. Why is missing metric data particularly important for a function that executes once per weekday?
+
+6. What is the difference between the last modification timestamp of a Parquet file and its most recent observation date?
+
+7. If your silver file contains exactly 16,228 observations, does that prove the transformation was correct?
+
+8. Why might a Lambda alarm enter the `ALARM` state even though an automatic retry subsequently succeeds?
+
+9. How would you determine whether an unusually slow ingestion was caused by FRED, pandas or S3?
+
+10. Why is a Lambda request ID insufficient for tracing an entire multi-function pipeline?
+
+11. Why would immutable bronze objects make monitoring and troubleshooting easier?
+
+12. How could your monitoring system detect that the monitoring Lambda itself had stopped executing?
+
+If you can answer these questions after the practical lab, I would consider Session 3 very successful.
+
+# Would I change your study sequence?
+
+**Slightly.**
+
+Your proposed immutable bronze lab has introduced a worthwhile architectural question earlier than originally planned.
+
+I would revise the next few sessions as follows.
+
+| Session | Topic | Primary deliverable |
+|---|---|---|
+| **3** | **CloudWatch monitoring and observability** | Structured logs, dashboard and tested email alerts |
+| 4 | Lambda failures, retries and recovery | Controlled failures, retry experiments and failure destinations |
+| 5 | Immutable bronze and current silver | Reproducible snapshots, lineage and replay protection |
+| 6 | Scheduled end-to-end pipeline | Automated ingestion, transformation and missing-run detection |
+| 7 | Parameterized FRED ingestion | Multiple financial series |
+| 8 | Glue Data Catalog and Athena | SQL queries over silver Parquet datasets |
+| 9 | Gold-layer financial analytics | A calculated 10-year minus 2-year Treasury spread |
+| 10 | Infrastructure as Code | Reproducible deployment of your data lake |
+
+There is a reasonable argument for doing your immutable bronze lab immediately. Your recent S3 notification work is fresh in your mind, and the fixed-key overwrite problem is already apparent.
+
+However, I would still prioritize monitoring and failure handling.
+
+When we eventually experiment with duplicate notifications, delayed events, conflicting writes, retries and historical replays, structured logs and CloudWatch queries will make those experiments substantially more informative.
+
+We will be able to observe exactly what happened instead of reconstructing events primarily from the final contents of an S3 bucket.
+
+# Recommended AWS reading
+
+I would read these in the following order.
+
+| Order | Reading | Priority |
+|---|---|---|
+| 1 | [Amazon CloudWatch concepts](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/cloudwatch_concepts.html) | Essential |
+| 2 | [Lambda metrics](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-metrics-types.html) | Essential |
+| 3 | [Python Lambda logging](https://docs.aws.amazon.com/lambda/latest/dg/python-logging.html) | Essential |
+| 4 | [CloudWatch Logs Insights example queries](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CWL_QuerySyntax-examples.html) | Essential |
+| 5 | [Using CloudWatch alarms](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/AlarmThatSendsEmail.html) | Essential |
+| 6 | [Handling missing alarm data](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarms-and-missing-data.html) | Essential |
+| 7 | [Monitoring EventBridge Scheduler](https://docs.aws.amazon.com/scheduler/latest/UserGuide/monitoring-cloudwatch.html) | Recommended |
+| 8 | [Publishing custom metrics](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/publishingMetrics.html) | Recommended |
+| 9 | [CloudWatch Embedded Metric Format](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format.html) | Optional |
+| 10 | [AWS Lambda Powertools for Python](https://docs.aws.amazon.com/powertools/python/latest/) | Future study |
+
+I would defer X-Ray, OpenTelemetry and advanced distributed tracing until you have a larger application with more components.
+
+# My overall assessment {.unnumbered}
+
+Your project has reached an important transition.
+
+Your first two sessions concentrated on **building a working data pipeline**. The next two sessions should concentrate on **operating a dependable data pipeline**.
+
+The fact that you've already independently reconciled bronze and silver observations, measured storage reduction, experimented with layer rollback and proposed immutable historical snapshots makes this an especially good time to introduce observability.
+
+My recommendation is to proceed with Session 3, beginning with CloudWatch Metrics and Logs Insights using the evidence already generated by your December 24 experiment.
+
+We can accomplish a substantial portion of that initial investigation before writing another line of Python.
+
+*Verification note. This lesson draws on local project files and AWS documentation. No live AWS resources were accessed or changed. The monitoring exercises are proposed work.*
+
