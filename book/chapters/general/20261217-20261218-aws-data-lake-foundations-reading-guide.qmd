@@ -1,0 +1,133 @@
+---
+execute:
+  enabled: false
+---
+
+# AWS Data Lake Foundations
+
+*Follow a daily Treasury rate from FRED to Amazon S3.*
+
+## Guiding question {.unnumbered}
+
+What changes when a daily download moves from a laptop to AWS, and how can we preserve enough history to reproduce an earlier analysis?
+
+Use one series throughout this guide. **DGS3MO** is the three-month Treasury yield series in Federal Reserve Economic Data (FRED). Start with a Python program that downloads observations and stores the raw response in Amazon S3. By the end, you should be able to explain who made each request, where the data went and which version of a rate was available for a particular decision.
+
+These five assignments support the eight-week financial data lake study plan. Allow **4 hours 15 minutes** in total, including the checks. With an hour a week, finish one assignment per week and use the shorter weeks to revisit your diagram.
+
+| Reading | Time | What to produce | Original status |
+|---|---:|---|---|
+| [Cloud foundations](#foundations) | 60 min | Two sketches of the download | Completed |
+| [Networking and APIs](#requests) | 60 min | Four labeled messages | Completed |
+| [Credentials and permissions](#identity) | 45 min | A way to compare callers | Planned |
+| [Regions and endpoints](#regions) | 45 min | A map of clients and resources | Planned |
+| [S3 keys and versions](#history) | 45 min | A storage layout for revisions | Completed |
+
+The statuses reflect the original December 17–18, 2026 notes. If you're resuming the plan, start with the first unfinished reading and use the earlier checks for review.
+
+## Cloud foundations {#foundations}
+
+**What does AWS take over when Python runs in Lambda?** Begin with two sketches. In the first, your laptop runs Python. In the second, AWS Lambda runs the same code. In both, the program asks FRED for observations and writes the response to S3.
+
+1. **15 min** · [What is cloud computing?](https://docs.aws.amazon.com/whitepapers/latest/aws-overview/what-is-cloud-computing.html) Read about on-demand resources and usage-based pricing. Circle the compute resource in each sketch and underline the storage resource. Which tasks would you still manage, such as choosing the data and deciding who may read it?
+2. **20 min** · [How IAM works](https://docs.aws.amazon.com/IAM/latest/UserGuide/intro-structure.html). AWS Identity and Access Management (IAM) evaluates requests for access. Label the caller, action and resource for a single upload. Separate the person allowed to start the job from the identity the running job uses.
+3. **20 min** · [What is Amazon S3?](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html) Focus on buckets, objects and keys. A bucket holds objects. Each object has a key that names it within the bucket. Sketch a key for one raw FRED response.
+
+**5-minute check.** Redraw both versions from memory. Which arrows change when the job moves?
+
+::: {.callout-tip collapse="true" title="Compare your sketches"}
+The program still initiates both requests. Lambda replaces the laptop as the place where the code runs. The AWS identity used for the upload can change even when the destination bucket and key stay the same.
+:::
+
+## Networking and APIs {#requests}
+
+**How does a rate travel from FRED to S3?** An application programming interface (API) defines how a client can request an operation. Here Python is the client in two separate HTTPS exchanges. Trace them individually so you can tell which one failed.
+
+1. **15 min** · [How the web works](https://developer.mozilla.org/en-US/docs/Learn_web_development/Getting_started/Web_standards/How_the_web_works). Read through the explanation of the Domain Name System (DNS). Picture Python in place of the browser. What does DNS help it find for `api.stlouisfed.org`?
+2. **15 min** · [Overview of HTTP](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Overview). Focus on the flow of messages. Find the method, target, headers and body of a request, then the status of the response.
+3. **10 min** · [FRED series observations](https://fred.stlouisfed.org/docs/api/fred/series_observations.html). Find the series ID and requested output format in the JSON example's request, then locate the observations array in the response. Substitute `DGS3MO` mentally. Keep real API keys out of notes and logs.
+4. **15 min** · [S3 PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html). Read the introduction, permissions summary and request syntax. Find the object key and body that the Python software development kit (SDK) sends on your behalf. Skip the optional headers.
+
+**5-minute check.** Draw the four messages from memory. Which two carry financial data? Suppose FRED returned observations and S3 returned HTTP 403 Access Denied. Where would you investigate first?
+
+::: {.callout-tip collapse="true" title="Compare your diagram and diagnosis"}
+| Direction | Message | Carries observations? |
+|---|---|---|
+| Python → FRED | GET request specifying the series and date range | No |
+| FRED → Python | Successful response containing observations | Yes |
+| Python → S3 | PUT request with the raw response in its body | Yes |
+| S3 → Python | Response reporting the upload result | No |
+
+The download succeeded. An S3 response means the upload request reached S3. Start with the AWS caller and its permission to write that key. A 403 alone cannot tell you which policy caused the denial. A timeout would leave you with less evidence about the outcome.
+:::
+
+## Credentials and permissions {#identity}
+
+**Why might the terminal upload succeed while a notebook on the same laptop gets a 403?** A profile is a named collection of settings. Credentials establish the caller's identity (authentication). Permissions determine what that caller can do (authorization). The FRED API key and the AWS credentials serve different requests.
+
+1. **10 min** · [IAM best practices](https://docs.aws.amazon.com/IAM/latest/UserGuide/best-practices.html). Compare the recommendations for people and workloads. Explain why each collaborator needs an identifiable session and why the automated job needs its own execution role.
+2. **15 min** · [Boto3 credentials](https://boto3.amazonaws.com/v1/documentation/api/latest/guide/credentials.html). Boto3 is the AWS SDK for Python. Read the ordered list of credential sources, then the sections on environment variables and shared files. Find the session token used with temporary credentials. Skip the container details.
+3. **10 min** · [GetCallerIdentity](https://docs.aws.amazon.com/cli/latest/reference/sts/get-caller-identity.html). Compare the user and assumed-role examples. Find the Amazon Resource Name (ARN) that identifies the caller. What would a successful identity lookup leave untested?
+
+**10-minute check.** The terminal selects a named profile. The notebook started with AWS credentials in its environment and creates a default Boto3 session. Can you assume both use the same identity? Describe how you would check without copying credentials into a notebook.
+
+::: {.callout-tip collapse="true" title="Compare the callers"}
+Environment credentials can take precedence over shared credentials files in a default session. For a future account check, compare the ARN from `aws sts get-caller-identity --profile PROFILE_NAME` with `session.client("sts").get_caller_identity()["Arn"]` using the exact session that performs the notebook upload. This is a reading exercise. No live lookup is needed.
+
+Compare the results privately. Keep credentials and account identifiers out of notes. An ARN identifies the caller. Trace the session settings separately to learn how it obtained credentials, then check authorization for the upload.
+:::
+
+## Regions and endpoints {#regions}
+
+**What determines where a request goes and where the data lives?** A Region is a geographic area containing multiple isolated Availability Zones. An endpoint is the service address contacted by the client. The SDK uses the configured Region when choosing an endpoint. A laptop's time zone determines neither the SDK configuration nor the bucket location.
+
+1. **15 min** · [Regions and Availability Zones](https://docs.aws.amazon.com/global-infrastructure/latest/regions/aws-regions-availability-zones.html). Sketch two zones within one Region. Compare the impact of a disruption in one zone with a disruption across the Region.
+2. **10 min** · [AWS service endpoints](https://docs.aws.amazon.com/general/latest/gr/rande.html). Identify the service name and Region in a regional hostname. Skip specialized endpoint types.
+3. **10 min** · [Region settings in AWS SDKs](https://docs.aws.amazon.com/sdkref/latest/guide/feature-region.html). Find the Region setting in the shared configuration file and the Python guidance. Explain how endpoint selection differs from credential selection.
+
+**10-minute check.** Add locations to your original sketches. Assume the Lambda function and a general purpose S3 bucket are in Ohio. You take your laptop from Chicago to California and change the default SDK Region. Which resources moved?
+
+::: {.callout-tip collapse="true" title="Check your map"}
+Only the laptop moved. Changing a client default can affect future requests. The existing bucket and function remain in Ohio. Mark FRED as an external API whose deployment location you haven't established.
+:::
+
+## S3 keys and versions {#history}
+
+**If Friday brings a correction to Monday's rate, how can you preserve both values and sync only the analysis data?** Draw the contents of one practice bucket. Each line below is a complete object key. The two JSON files are snapshots of the source. The Parquet file is a derived dataset organized by column for analysis.
+
+```text
+practice/raw/fred/DGS3MO/fetch_date=2026-12-14/run-a.json
+practice/raw/fred/DGS3MO/fetch_date=2026-12-18/run-b.json
+practice/analysis/rates/year=2026/part-01.parquet
+```
+
+1. **10 min** · [Object keys](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html). Focus on the flat namespace and folder examples. Which characters belong to the key? What would happen if both downloads used the same key?
+2. **10 min** · [Organizing objects using prefixes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-prefixes.html). A prefix is the beginning of a key. Compare listing by prefix with grouping results using a delimiter such as `/`. Identify the longest shared prefix ending in a slash for the two raw snapshots.
+3. **15 min** · [S3 Versioning](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html). Read about overwrites, delete markers and storage costs. Compare a new key for every download with repeated writes to a single key in a versioning-enabled bucket. Consider the cost of keeping many versions of a large Parquet file.
+
+**10-minute check.** Which prefix should the laptop sync use? Suppose you're reconstructing a trade made before Tuesday's close. Do the two raw filenames establish what the trader could have known?
+
+::: {.callout-tip collapse="true" title="Separate storage history from publication history"}
+Use `practice/analysis/` for the sync. The raw snapshots survive under distinct keys even without versioning. With versioning enabled, repeated writes to one key create distinct object versions.
+
+For the trade, distinguish three dates. The **observation date** is the day the rate describes. The **publication time** determines when a particular revision became available. The **collection time** records when your program obtained it. Friday's download could contain a correction published earlier. Neither its filename nor an S3 version timestamp establishes when that correction first became public.
+:::
+
+## Apply the readings to the project {.unnumbered}
+
+Return to the two sketches. Add the caller, endpoint, bucket, key and expected response to each request where applicable. Then use the following questions to connect the readings to the rest of the study plan.
+
+| Design decision | Exercise |
+|---|---|
+| Compute and reliability | Compare a scheduled function, a virtual machine and a container for the daily job. If the upload times out, how could a retry avoid duplicating observations? What evidence would show that the job finished? |
+| Storage and analytics | Treat `year=2026/` as a partition, a grouping of files by year. Which files and columns would DuckDB need to read to calculate the average rate for 2026? |
+| Cost and scale | Compare a full laptop refresh with a daily update. Account for retained versions, requests, processing time and bytes transferred. |
+
+### Open project questions
+
+The readings explain how the services work. The following answers depend on the actual project configuration, release records or measurements.
+
+- Which credential sources do the terminal and notebook select, and which identities do they use?
+- Which Region holds the practice bucket, and how does it compare with the Python client's Region?
+- Which series provide enough revision and publication history to reconstruct the information available before market close?
+- How much data changes per sync, and how much does the laptop actually transfer?

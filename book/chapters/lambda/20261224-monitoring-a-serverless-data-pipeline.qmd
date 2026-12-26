@@ -1,0 +1,524 @@
+---
+execute:
+  enabled: false
+code-overflow: wrap
+---
+
+# Monitoring a Serverless Data Pipeline with CloudWatch
+
+::: {.callout-note title="Research question"}
+The ingestion function succeeded, but the silver file still contains yesterday's data. How can we find out what happened?
+:::
+
+Start with the last confirmed write. Check the bronze object's timestamp and key, then look for a transformation invocation, its execution report and the application log confirming the silver write. Finally, inspect the latest valid observation in the output. Each check answers a different question.
+
+The [S3 event lab](20261224-lab-s3-event-driven-lambda.qmd) used DGS10, the 10-year Treasury yield series from Federal Reserve Economic Data (FRED). We need to keep two workflows separate when interpreting the evidence.
+
+| Workflow | Trigger | Result |
+|---|---|---|
+| Original FRED ingestion | Weekdays at 4 PM Chicago time | CSV in the original test bucket |
+| Experimental bronze-to-silver pipeline | Manual ingestion invocation | Automatically generated silver Parquet file |
+
+The scheduled function is `fred-download-test`. The experimental functions are `fred-download-layer-test` and `fred-transform-layer-test`. A quiet afternoon on the experimental dashboard is expected if nobody started a download. The examples below use the December 24, 2026 lab as a baseline. The alarms and additional instrumentation are proposed exercises.
+
+## What can we observe?
+
+**Observability** means being able to infer what happened inside a system from the evidence it produces. Amazon CloudWatch brings together the measurements and logs we'll use to investigate this pipeline.
+
+| Pillar | What it contains | FRED example |
+|---|---|---|
+| Metrics | Numerical measurements over time | Lambda duration was 1,985 ms |
+| Logs | Records of individual events | Removed 723 blank yields |
+| Traces | The path and timing of a request across components | Time spent retrieving parameters, downloading FRED data and writing to S3 |
+
+For example, the historical transformation produced this Lambda execution report.
+
+```text
+Duration: 1984.78 ms
+Billed Duration: 5172 ms
+Memory Size: 512 MB
+Max Memory Used: 260 MB
+Init Duration: 3187.13 ms
+```
+
+The handler ran for about two seconds. Initializing the execution environment took another three seconds. To find out whether the function wrote the right observations, we need information from the application itself.
+
+## Choose a metric and a statistic
+
+A **metric** is a time series of measurements. Within an account and Region, a namespace groups related metrics, and dimensions identify which resource or combination of resources the values describe. To isolate transformation duration, select the following series and inspect a data point.
+
+| Concept | Example |
+|---|---|
+| Namespace | `AWS/Lambda` |
+| Metric name | `Duration` |
+| Dimension | `FunctionName` |
+| Dimension value | `fred-transform-layer-test` |
+| Timestamp | December 24, 2026 |
+| Value | 1,984.78 |
+| Unit | Milliseconds |
+
+A **period** is the interval over which CloudWatch summarizes measurements. Suppose five invocations in one minute take 100, 120, 110, 150 and 920 milliseconds. The average is 280 ms. The maximum exposes the slow invocation. For a workload with only a few observations, look at individual reports alongside the maximum.
+
+| Metric | Recommended statistic | Question |
+|---|---|---|
+| `Invocations` | Sum | Did my function execute? |
+| `Errors` | Sum | Did an execution fail? |
+| `Duration` | Maximum | How long did execution take? |
+| `Throttles` | Sum | Was an invocation rejected because of concurrency limits? |
+| `ConcurrentExecutions` | Maximum | How many executions ran simultaneously? |
+| `AsyncEventAge` | Maximum | How long did an asynchronous event wait before execution? |
+
+Use the [Lambda metrics reference](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-metrics-types.html) to distinguish a rejected request from a failed execution. A throttled request never starts the handler. An invocation that starts and then times out counts as an error. A retry can produce another invocation for the same upload.
+
+The [S3 notification](20261223-s3-event-notifications-and-lambda.qmd) invokes Lambda asynchronously. `AsyncEventAge` measures the delay from entry into Lambda's asynchronous queue to invocation. A two-second transformation can still deliver a late result if the event spent fifteen minutes waiting. This metric covers only the Lambda queue portion of the delay.
+
+### Compare execution and initialization
+
+| Measurement | Ingestion | Transformation |
+|---|---:|---:|
+| Initialization | 114.86 ms | 3,187.13 ms |
+| Handler duration | 18,375.55 ms | 1,984.78 ms |
+| Billed duration | 18,491 ms | 5,172 ms |
+| Allocated memory | 512 MB | 512 MB |
+| Maximum memory used | 189 MB | 260 MB |
+
+The standard Lambda `Duration` metric measures function execution time and excludes cold-start initialization. The execution report lets you examine initialization and billed duration separately.
+
+Your ingestion function also imports dependencies inside functions, while your transformation imports several large libraries at module scope. This affects where import time appears in your measurements.
+
+The [layer deployment lab](20261222-lab-lambda-layer-deployment.qmd) explains how Lambda loads dependencies. To measure the FRED request separately, start a timer immediately before the request. Timing the entire helper includes any imports and Parameter Store calls it performs.
+
+```python
+import time
+
+start = time.perf_counter()
+
+data = download_series()
+
+download_ms = (time.perf_counter() - start) * 1_000
+```
+
+Repeat the measurement around CSV conversion and the S3 write. The following timings are illustrative.
+
+```json
+{
+  "event": "ingestion_completed",
+  "series_id": "DGS10",
+  "download_ms": 16450,
+  "csv_conversion_ms": 820,
+  "s3_upload_ms": 310,
+  "observations": 16951,
+  "latest_observation": "2026-12-22"
+}
+```
+
+### Make failures visible
+
+The ingestion handler checks for usable observations before replacing the bronze snapshot.
+
+```python
+if data.dropna().empty:
+    raise ValueError(
+        "No usable DGS10 observations; leaving bronze unchanged"
+    )
+```
+
+An unhandled exception makes the failure visible in `Errors`. A handler that catches an exception and returns `{"status_code": 500}` has returned normally. Lambda can count that execution as successful. If a dependency includes request URLs or credentials in exceptions, replace sensitive details with a safe error message before propagating the failure. Keep API keys, authorization headers and raw request URLs out of logs.
+
+## Follow a run through CloudWatch Logs
+
+By default, Lambda writes to a **log group** named `/aws/lambda/<function-name>`. Each execution environment writes a **log stream** within that group. A stream can contain several invocations. Use the request ID to identify one invocation across its [Lambda log entries](https://docs.aws.amazon.com/lambda/latest/dg/python-logging.html).
+
+In the default text format, `START` and `END` mark invocation boundaries. `REPORT` summarizes resource use. To see what the application accomplished, use **structured logging**, which records facts as named fields. The transformation logs the following fields after the silver write succeeds.
+
+```python
+print(json.dumps({
+    "event": record["eventName"],
+    "source": f"s3://{BRONZE}/{key}",
+    "destination": f"s3://{target}/{output_key}",
+    "rows_in": rows_in,
+    "rows_out": rows_out,
+    "bytes_in": len(raw),
+    "bytes_out": len(body),
+}))
+```
+
+For the historical run, the record looks like this.
+
+```json
+{
+  "event": "ObjectCreated:Put",
+  "source": "s3://pritamdalal-data-lake-bronze/fred/event-test/DGS10.csv",
+  "destination": "s3://pritamdalal-data-lake-silver/fred/event-test/DGS10.parquet",
+  "rows_in": 16951,
+  "rows_out": 16228,
+  "bytes_in": 268121,
+  "bytes_out": 123671
+}
+```
+
+### Log the ingestion result
+
+Returning a dictionary to a synchronous caller doesn't automatically preserve its fields in CloudWatch Logs. The following excerpt extends the ingestion handler after the empty-data check and successful bronze write.
+
+```python
+import json
+
+# Construct the summary after S3 confirms the write.
+summary = {
+    "event": "ingestion_completed",
+    "request_id": context.aws_request_id,
+    "status_code": response["ResponseMetadata"]["HTTPStatusCode"],
+    "series_id": SERIES_ID,
+    "observations": len(data),
+    "nonblank_yields": int(data.count()),
+    "blank_yields": int(data.isna().sum()),
+    "latest_observation": (
+        data.dropna().index.max().date().isoformat()
+    ),
+    "bytes": len(body),
+    "s3_uri": f"s3://{bucket}/{key}",
+}
+
+# Preserve the result in CloudWatch Logs.
+print(json.dumps(summary))
+
+# Also return it to synchronous callers.
+return summary
+```
+
+The request ID identifies this invocation. Dropping blank yields before choosing the latest date prevents an empty observation from advancing the reported date. The earlier guard ensures there is at least one usable yield.
+
+## Investigate a run with Logs Insights
+
+Select `/aws/lambda/fred-transform-layer-test` in CloudWatch Logs Insights and choose a time range containing a known upload. Start with the raw messages, then check that CloudWatch [discovered the JSON fields](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CWL_AnalyzeLogData-discoverable-fields.html). Each pipe passes results to the next query command.
+
+```text
+fields @timestamp, @message
+| sort @timestamp desc
+| limit 20
+```
+
+### Which writes completed?
+
+```text
+fields @timestamp, source, rows_in, rows_out,
+       bytes_in, bytes_out
+| filter ispresent(rows_out)
+| sort @timestamp desc
+| limit 20
+```
+
+Check the source key before comparing counts. The small test file and the historical CSV use the same function. A missing result can mean that the selected time range excludes the run or that the success log was never written.
+
+### How many observations were excluded?
+
+```text
+fields @timestamp, rows_in, rows_out,
+       rows_in - rows_out as excluded_rows
+| filter ispresent(rows_out)
+| sort @timestamp desc
+```
+
+The December 24 transformation excluded 723 blank yields. If the cleaning rules change, log a separate count for each reason.
+
+### How much smaller was the output?
+
+```text
+fields @timestamp, bytes_in, bytes_out,
+       100 * (1 - bytes_out / bytes_in) as reduction_pct
+| filter bytes_in > 0 and ispresent(bytes_out)
+| sort @timestamp desc
+```
+
+The reduction from 268,121 to 123,671 bytes was 53.87%. Removing blank rows, changing the schema and writing compressed Parquet all affected this comparison.
+
+### Where did execution time go?
+
+```text
+filter @type = "REPORT"
+| fields @timestamp, @requestId, @duration,
+         @billedDuration, @maxMemoryUsed
+| sort @timestamp desc
+| limit 20
+```
+
+You can also calculate summary statistics.
+
+```text
+filter @type = "REPORT"
+| stats count(*) as executions,
+        avg(@duration) as average_ms,
+        max(@duration) as maximum_ms,
+        max(@maxMemoryUsed) / 1024 / 1024 as peak_mb
+  by bin(1d)
+```
+
+Daily groups can cross local calendar boundaries. Check the time zone against the Chicago schedule. For individual operations, compare the application timers with the Lambda report.
+
+### Which invocations need investigation?
+
+```text
+fields @timestamp, @requestId, @message
+| filter @message like /ERROR|Exception|Traceback|Task timed out/
+| sort @timestamp desc
+| limit 50
+```
+
+Text searches can miss errors and match harmless messages. Compare these results with `Errors` and inspect the surrounding records for each request ID.
+
+## Build a dashboard and an alert
+
+A **dashboard** puts related graphs on one screen. Start with a seven-day view so that infrequent runs are visible. Keep the scheduled download separate from the two experimental functions.
+
+| Question | Suggested graphs |
+|---|---|
+| Did both experimental stages run? | Invocation and error counts by function |
+| Did work queue up? | Maximum asynchronous event age and throttle counts |
+| Which stage slowed down? | Maximum duration by function |
+| Did the output change? | Silver row count and latest valid observation from application logs |
+
+A **metric alarm** evaluates a condition over successive periods. For the experimental transformation, start with a single failed execution.
+
+| Setting | Value |
+|---|---|
+| Alarm name | `fred-transform-errors` |
+| Namespace | `AWS/Lambda` |
+| Metric | `Errors` |
+| FunctionName | `fred-transform-layer-test` |
+| Statistic | Sum |
+| Period | 5 minutes |
+| Threshold | Greater than or equal to 1 |
+| Evaluation periods | 1 |
+| Datapoints to alarm | 1 |
+| Missing data | Treat as not breaching |
+| Action | Notify an SNS topic |
+
+| State | Meaning |
+|---|---|
+| `OK` | The alarm condition is not currently satisfied |
+| `ALARM` | The alarm condition is satisfied |
+| `INSUFFICIENT_DATA` | CloudWatch lacks sufficient information to determine the state |
+
+With **M out of N** evaluation, at least M of the N evaluated data points must breach the threshold. Two out of three catches errors in two separate periods, but a single daily failure could go unnoticed. One out of one makes that failure visible even if a later retry succeeds.
+
+### Decide what silence means
+
+CloudWatch allows you to configure how an alarm treats missing data.
+
+| Option | Interpretation |
+|---|---|
+| `notBreaching` | Treat missing measurements as healthy |
+| `breaching` | Treat missing measurements as a violation |
+| `ignore` | Retain the current alarm state |
+| `missing` | Allow insufficient data when appropriate |
+
+For an infrequent function, most five-minute periods have no executions. Treating missing data as nonbreaching makes sense for an error alarm. A disabled schedule also produces no errors, so we need a separate check for expected work. See [alarm evaluation](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarm-evaluation.html) and [missing data](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarms-and-missing-data.html).
+
+### Send an email on a state change
+
+Amazon Simple Notification Service (SNS) distributes messages from a topic to its subscribers. To test the notification path in an isolated lab, use the following sequence.
+
+1. Create a standard SNS topic called `fred-data-alerts`.
+2. Create an email subscription.
+3. Confirm the subscription through the AWS confirmation email.
+4. Configure a CloudWatch alarm to publish to the topic.
+5. Test the alert.
+6. Observe the alarm returning to `OK`.
+
+An [SNS notification](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/Notify_Users_Alarm_Changes.html) normally fires on a state change. Further errors while the alarm remains in `ALARM` may produce no additional email. Returning to `OK` tells us the alarm condition cleared. Check the actual output before declaring a refresh successful.
+
+## Detect a missing run
+
+EventBridge Scheduler publishes its own metrics under `AWS/Scheduler`.
+
+| Metric | Purpose |
+|---|---|
+| `InvocationAttemptCount` | Monitor attempts to invoke scheduled targets |
+| `TargetErrorCount` | Detect errors returned by target APIs |
+| `InvocationDroppedCount` | Detect invocations abandoned after retry exhaustion |
+
+These provide insight into schedule delivery.
+
+A successful delivery to Lambda does not guarantee that the function subsequently executed successfully. That is why both Scheduler and Lambda monitoring are useful.
+
+Also, Scheduler metrics can be grouped by schedule group. If multiple schedules share a group, its aggregate metrics may not identify the behavior of one particular schedule.
+
+**AWS reading:** [Monitoring EventBridge Scheduler with CloudWatch](https://docs.aws.amazon.com/scheduler/latest/UserGuide/monitoring-cloudwatch.html).
+
+For the original weekday download, consider an independent check at 4:30 p.m. Chicago time, thirty minutes after the scheduled start. Account for weekends, daylight saving time and the expected completion window.
+
+```text
+4:00 PM
+    Scheduled ingestion
+             │
+             ▼
+       Expected S3 object
+
+4:30 PM
+    Monitoring Lambda
+             │
+             ├── Inspect S3 object metadata
+             ├── Validate expected refresh
+             └── Report success or failure
+```
+
+The monitoring Lambda could use S3's `head_object` operation to inspect the object's `LastModified` timestamp and size without downloading its contents.
+
+Check that the object belongs to the expected window and has a plausible size. Publish a success signal for each completed check and monitor that signal separately so a failed checker cannot stay silent. If the experimental workflow later runs on a schedule, check the silver output and its source identity as well.
+
+## Separate processing freshness from data freshness
+
+| Property | Value |
+|---|---|
+| Ingestion date | December 24, 2026 |
+| Latest valid DGS10 observation | December 22, 2026 |
+| Latest valid yield | 5.02% |
+
+The December 24 run matched every valid bronze observation to its silver counterpart. That comparison alone cannot tell us whether FRED should have published another yield by then.
+
+**Processing freshness** describes how recently your system successfully processed data.
+
+**Data freshness** describes how recently the underlying source supplied a valid observation.
+
+Compare these three cases on December 24.
+
+| Scenario | Last processed | Latest observation |
+|---|---|---|
+| A | December 24 | December 22 |
+| B | December 24 | November 30 |
+| C | December 10 | December 10 |
+
+Scenario A may be perfectly reasonable.
+
+Scenario B deserves investigation even though the pipeline executed successfully.
+
+Scenario C suggests that processing itself may have stopped.
+
+For financial time series, weekends, market holidays, publication delays and series-specific release calendars are important.
+
+A rule requiring today's observation every weekday would produce misleading alerts for some datasets.
+
+### Reconcile the output
+
+| Dimension | Question |
+|---|---|
+| Freshness | Is the latest observation sufficiently recent? |
+| Completeness | Are expected observations present? |
+| Validity | Can dates and yields be interpreted correctly? |
+| Uniqueness | Are observation dates duplicated unexpectedly? |
+| Consistency | Does silver agree with bronze? |
+| Volume | Has the number of records changed unexpectedly? |
+| Lineage | Can we determine which source produced the output? |
+
+Under the lab's cleaning rules, every bronze row must be accounted for as either a valid silver observation or an excluded blank. This is a **data quality invariant**, a relationship we expect to hold on every successful run.
+
+| Case | Bronze | Silver | Blanks | Unexplained |
+|---|---:|---:|---:|---:|
+| December 24 | 16,951 | 16,228 | 723 | 0 |
+| Hypothetical failure | 16,951 | 15,900 | 723 | 328 |
+
+A duplicate date could replace a missing date without changing the count. Keep the independent date-by-date and yield-by-yield comparison from the previous lab.
+
+## Publish a custom metric
+
+Lambda provides execution metrics automatically. To graph `SilverRows`, we must supply the application measurement. There are three ways to do this.
+
+1. A [CloudWatch Logs metric filter](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/MonitoringLogData.html) extracts `rows_out` from new matching log records. Start here because the transformation already logs the value. Restrict matches to the historical DGS10 key so the three-row sample cannot distort the graph. Existing log records remain available for queries but won't populate the new metric retroactively.
+2. The handler can [publish a metric directly](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/publishingMetrics.html) with boto3. This requires permission and an extra network call. Decide how a failed metric submission should affect a completed silver write.
+3. [Embedded Metric Format](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format.html) adds metric definitions to structured log events so CloudWatch can extract measurements automatically.
+
+The direct approach looks like this.
+
+```python
+import boto3
+
+
+def publish_silver_rows(series_id, rows_out):
+    cloudwatch = boto3.client("cloudwatch")
+
+    cloudwatch.put_metric_data(
+        Namespace="FredDataLake",
+        MetricData=[
+            {
+                "MetricName": "SilverRows",
+                "Dimensions": [
+                    {
+                        "Name": "SeriesId",
+                        "Value": series_id,
+                    }
+                ],
+                "Value": rows_out,
+                "Unit": "Count",
+            }
+        ],
+    )
+```
+
+Each distinct combination of metric name and dimensions can create a separate time series. Use bounded dimensions such as `SeriesId` and `Environment`. Keep unique request IDs in logs. For a snapshot size, inspect individual values or the latest run's logs. Summing two runs would count the same historical observations twice.
+
+## Connect the two invocations
+
+Each Lambda invocation has its own request ID. A **correlation ID** ties several operations to the same pipeline run. For example, ingestion could generate a `run_id`, log it and attach it as metadata to the bronze object. The transformation would read the metadata, log the same ID and carry it into the silver output.
+
+```text
+Ingestion Lambda
+    run_id = abc123
+          │
+          ▼
+Bronze CSV
+    metadata: run-id = abc123
+          │
+          ▼
+Transformation Lambda
+    run_id = abc123
+          │
+          ▼
+Silver Parquet
+    source_run_id = abc123
+```
+
+Select both log groups and search for the shared ID.
+
+```text
+fields @timestamp, @log, event, run_id
+| filter run_id = "abc123"
+| sort @timestamp asc
+```
+
+There is a limitation with the fixed bronze key. Suppose upload B replaces upload A before the handler for A calls `get_object`. It reads B's contents and metadata. A shared ID then identifies the object read, which may differ from the object that caused the [notification](https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-content-structure.html). Immutable keys or reads tied to the event's object version make **data lineage**, the record of which input produced each output, more reliable.
+
+## Manage monitoring costs
+
+| Resource | Potential cost driver |
+|---|---|
+| CloudWatch Logs | Volume of log data ingested and retained |
+| Logs Insights | Volume of data scanned |
+| Custom metrics | Number of distinct metric time series |
+| Dashboards | Number of dashboards and usage |
+| Alarms | Number and type of monitored metrics |
+| SNS | Messaging and delivery usage |
+
+Limit Logs Insights queries to the relevant time range and groups. Choose a log retention period that covers the investigations you expect to perform. Preserve evidence before shortening retention. Keep historical financial data in S3 and review [CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/) when adding metrics or alarms.
+
+## Practice investigation
+
+1. Find a known upload in the transformation log group. Compare its request ID, duration and peak memory with its application summary.
+2. Use the queries to reproduce the excluded row count and size reduction. Explain why neither value proves the yields are correct.
+3. Sketch the graphs and alarm you would use to distinguish a failed transformation from a missing upload. Predict what happens if a retry succeeds.
+4. Design a check for the scheduled download that can also reveal when the checker itself has stopped running.
+
+## Further reading
+
+| Order | Reading | Priority |
+|---|---|---|
+| 1 | [Amazon CloudWatch concepts](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/cloudwatch_concepts.html) | Essential |
+| 2 | [Lambda metrics](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-metrics-types.html) | Essential |
+| 3 | [Python Lambda logging](https://docs.aws.amazon.com/lambda/latest/dg/python-logging.html) | Essential |
+| 4 | [CloudWatch Logs Insights example queries](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CWL_QuerySyntax-examples.html) | Essential |
+| 5 | [Using CloudWatch alarms](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/AlarmThatSendsEmail.html) | Essential |
+| 6 | [Handling missing alarm data](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarms-and-missing-data.html) | Essential |
+| 7 | [Monitoring EventBridge Scheduler](https://docs.aws.amazon.com/scheduler/latest/UserGuide/monitoring-cloudwatch.html) | Recommended |
+| 8 | [Publishing custom metrics](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/publishingMetrics.html) | Recommended |
+| 9 | [CloudWatch Embedded Metric Format](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format.html) | Optional |
+| 10 | [AWS Lambda Powertools for Python](https://docs.aws.amazon.com/powertools/python/latest/) | Future study |

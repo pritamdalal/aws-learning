@@ -9,9 +9,20 @@
 
 # Book output
 /book/_book/
+/book/site_libs/
 
 # AWS local configuration and credentials
 .aws/
+
+# Private keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Operating system metadata
+.DS_Store
+Thumbs.db
 
 # Lambda deployment archives
 /examples/lambda/**/*.zip
@@ -169,6 +180,8 @@ activemq-data/
 
 # Environments
 .env
+.env.*
+!.env.example
 .envrc
 .venv
 env/

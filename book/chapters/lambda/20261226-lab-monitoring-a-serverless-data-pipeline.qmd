@@ -1,0 +1,1448 @@
+---
+execute:
+  enabled: false
+code-overflow: wrap
+---
+
+# Lab: Monitoring a Serverless FRED Pipeline with CloudWatch
+
+## What can we tell from a successful Lambda invocation?
+
+**Question.** How can I tell whether my FRED pipeline ran, where it spent its time, whether it produced usable observations and whether anyone would notice a failure?
+
+**Answer.** We added structured logs to two experimental Lambda functions, built the seven-widget **data-lake** dashboard and received an email after a deliberate transformation failure. The first measured download spent **9.59 seconds importing Python dependencies** and **7.57 seconds in the FRED call**. A second download took 8.23 seconds in total. On December 26 our custom CloudWatch metric recorded **16,228 silver rows**. A successful refresh still left us with a separate question about how current the underlying yields were.
+
+| Part | Practical result | Status |
+|---|---|---|
+| A | Reconciled metrics, raw log streams and Logs Insights results | Verified |
+| B | Deployed both instrumented handlers and compared two pipeline runs | Verified |
+| C | Built the dashboard and tested the transformation alarm through email delivery and recovery | Verified |
+| D | Graphed silver row counts and designed a weekday refresh check with a daily heartbeat | Metric verified, checks proposed |
+
+This lab applies the [CloudWatch monitoring concepts](20261224-monitoring-a-serverless-data-pipeline.qmd) to the FRED pipeline. We collected the evidence on December 24–26, 2026. Times below are Chicago local time (UTC−06:00 in December) unless marked UTC. The observations describe these runs. A new download can produce different dates, counts and timings.
+
+### Starting point and boundaries
+
+The [first Lambda lab](20261219-lab-first-lambda-function.qmd) introduced the download from Federal Reserve Economic Data (FRED). The [layer lab](20261222-lab-lambda-layer-deployment.qmd) separated dependencies from code. The [S3 event lab](20261224-lab-s3-event-driven-lambda.qmd) connected the two experimental functions and verified the individual yields. DGS10 is the 10-year Treasury constant maturity rate, expressed as a percentage.
+
+```text
+Original workflow
+Weekdays at 4 PM → fred-download-test → original test CSV
+
+Experimental workflow
+Manual test {} → fred-download-layer-test ← Parameter Store and FRED
+                         ↓
+             Bronze · fred/event-test/DGS10.csv
+                         ↓ S3 ObjectCreated
+                fred-transform-layer-test
+                         ↓
+             Silver · fred/event-test/DGS10.parquet
+
+Both experimental functions → Lambda metrics → error alarms → SNS → email
+                            → JSON logs → Logs Insights → dashboard
+Transformation log          → metric filter → SilverRows → dashboard
+```
+
+Bronze retains the blank yields. Silver contains the cleaned, sorted observations. The original weekday download and the manual experiment have different destinations. The original schedule does **not** start the bronze-to-silver workflow.
+
+We used Bash, the AWS CLI, the Management Console in **us-east-1** and the project's shared uv environment. Repeating the live steps requires the existing lab resources and permissions to inspect metrics and logs, run queries, update experimental code, manage the dashboard and alarms, and create an SNS topic, subscription and log metric filter. The two Lambda roles retained their existing data access. A filter extracts the metric from logs, so neither handler needs permission to publish metrics directly.
+
+::: {.callout-warning}
+## Before repeating the live steps
+
+Check your AWS identity, Region and destinations. Each successful manual download replaces the current experimental CSV and can trigger replacement of the current Parquet file. Preserve any snapshots you need first. Leave the original function, schedule, billing alarm and shared layers alone. Use dedicated names for a fresh deployment. Commands that update an existing alarm or dashboard can replace settings. Keep credentials, decrypted parameters and request URLs out of logs and test events. Rendering this document executes no examples.
+:::
+
+## Part A — Investigate the existing pipeline
+
+Start with the existing logs before changing either handler. Comparing the same invocations across Lambda metrics, log streams and Logs Insights lets us distinguish a missing query result from a missing execution.
+
+### Exercise 1. Compare three functions
+
+In **CloudWatch → Metrics → All metrics → Lambda → By Function Name**, select only the three FRED functions. Use **1 week**, **Local timezone**, a **1 hour** period and **Data table**. Select one metric at a time. Use **Sum** for Invocations, Errors and Throttles, then **Maximum** for Duration. Switch Duration to **Sum** to recover total handler time.
+
+A *namespace* groups metrics, here `AWS/Lambda`. The *dimension* `FunctionName` identifies which function produced a measurement. A *period* groups the measurements into time intervals. In our sparse data, a dash meant no measurement for that interval. A zero in Errors during an active hour meant Lambda recorded no execution errors.
+
+| Function | Invocations | Errors | Throttles | Total handler time | Mean per invocation |
+|---|---:|---:|---:|---:|---:|
+| `fred-download-test` | 9 | 0 | 0 | 95.6 s | 10.62 s |
+| `fred-download-layer-test` | 7 | 0 | 0 | 65.6 s | 9.37 s |
+| `fred-transform-layer-test` | 9 | 0 | 0 | 4.23 s | 0.47 s |
+
+**Why the table initially showed 1.04 seconds.** CloudWatch averaged four hourly maxima for the transformation function. We wanted the mean across nine executions, so we divided cumulative Duration by total Invocations over the same window. The sample includes several implementations and diagnostics. It cannot establish which packaging approach is faster.
+
+The two asynchronously invoked functions also exposed `AsyncEventsReceived`, `AsyncEventAge` and `AsyncEventsDropped`. Their presence says which measurements are available. Check the values before inferring a dropped event. See [Lambda metric definitions](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-metrics-types.html).
+
+### Exercise 2. Reconstruct nine invocations
+
+In **CloudWatch → Logs → Log groups**, open `/aws/lambda/fred-transform-layer-test`. Inspect the six December 24 streams in ascending order of last event. A log group contains streams, and a stream can contain several requests from a reused environment. Match each `START`, `END` and `REPORT` by request ID. An `INIT_START` and reported initialization time gave us evidence of a cold start. Later requests in the same stream without another initialization were consistent with warm reuse.
+
+| Stream | Start | Activity | Init ms | Handler ms | Peak MB |
+|---|---|---|---:|---:|---:|
+| A | 11:48:08 | Simulated S3 event | 125.61 | 20.93 | 35 |
+| A | 11:50:26 | Simulated S3 event | — | 9.48 | 35 |
+| B | 12:12:05 | Sample upload | 105.50 | 1.97 | 35 |
+| C | 12:19:19 | Sample overwrite | 130.95 | 2.15 | 34 |
+| D | 12:55:49 | Layer diagnostic | 3,112.52 | 544.04 | 211 |
+| D | 12:55:51 | Layer diagnostic | — | 21.49 | 211 |
+| D | 12:55:56 | Layer diagnostic | — | 18.52 | 211 |
+| E | 13:20:59 | Sample CSV to Parquet | 2,947.48 | 1,628.52 | 243 |
+| F | 14:15:03 | Historical CSV to Parquet | 3,187.13 | 1,984.78 | 260 |
+
+**Check.** Six cold starts and three warm invocations accounted for 4,231.88 ms of handler time. The five noon executions totaled 588.17 ms. The third layer diagnostic had been absent from the earlier written summary. In Stream F, 3,187.13 ms of initialization plus 1,984.78 ms of handler time rounded up to 5,172 billed milliseconds. Standard Duration excluded initialization. Peak memory can reflect earlier use of the same environment. See [Python Lambda logs](https://docs.aws.amazon.com/lambda/latest/dg/python-logging.html).
+
+Open `/aws/lambda/fred-download-layer-test` for the same experiment. The ingestion stream contained just four system records. Its handler returned a useful dictionary to the Console, but never printed that summary. We could measure the gap between functions without knowing precisely when S3 completed the write.
+
+| December 24 event | Time |
+|---|---|
+| Ingestion initialization | 14:14:39.914 |
+| Ingestion handler start → end | 14:14:40.032 → 14:14:58.409 |
+| Transformation initialization | 14:15:00.190 |
+| Transformation handler start → end | 14:15:03.381 → 14:15:05.366 |
+
+The observed interval was **25.452 seconds**. The 1.781 seconds between ingestion end and transformation initialization includes an unknown mix of delays. The logs do not isolate S3 notification latency or provide a shared run ID.
+
+### Exercise 3. Explain five missing records
+
+In **Logs Insights QL**, select only the transformation group and an absolute range of **December 24, 11:30 AM–2:30 PM Chicago time**. For a replay substitute a window containing your own runs. We used this query to inventory the events.
+
+```text
+fields @timestamp, @logStream, @message
+| sort @timestamp desc
+| limit 10000
+```
+
+We expected 45 events from 27 START/END/REPORT records, six initializations and 12 application messages. The query scanned 7.0 kB and returned **40**. Grouping the records located the discrepancy.
+
+```text
+fields @timestamp, @logStream
+| stats count(*) as event_count, min(@timestamp) as first_event,
+        max(@timestamp) as last_event by @logStream
+| sort first_event asc
+```
+
+| Stream | A | B | C | D | E | F |
+|---|---:|---:|---:|---:|---:|---:|
+| Stream viewer | 9 | 5 | 5 | 16 | 5 | 5 |
+| Logs Insights | 4 | 5 | 5 | 16 | 5 | 5 |
+
+Stream A's first query result began at 11:50:26.399, the second invocation. We checked the group's creation time. The following combines the CLI lookup and our local timestamp conversion. Run shell examples from the project root in the same Bash session.
+
+```bash
+export AWS_REGION=us-east-1
+GROUP=/aws/lambda/fred-transform-layer-test
+created=$(aws logs describe-log-groups --log-group-name-prefix "$GROUP" \
+    --query "logGroups[?logGroupName=='$GROUP'].creationTime | [0]" --output text)
+
+uv run python - "$created" <<'PY'
+import sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+print(datetime.fromtimestamp(int(sys.argv[1]) / 1000, ZoneInfo("America/Chicago")))
+PY
+```
+
+The CLI returned `1798134489746` **milliseconds** since the Unix epoch. That converts to **11:48:09.746**, exactly 930 ms after the first request ended at 11:48:08.816. All five missing timestamps predated the log group. [AWS documents this Logs Insights limitation](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/AnalyzingLogData.html). The stream viewer still showed the records. Creating the group before first invocation would avoid this specific gap.
+
+### Run the reconciliation from Bash
+
+The AWS CLI lets us repeat the same query over a fixed time range. A query runs asynchronously. First obtain its ID and then poll for completion. The CLI query bounds below are epoch **seconds**. For a new run, replace both bounds with timestamps that bracket the upload.
+
+```bash
+fred_query() {
+    local id status
+    id=$(aws logs start-query --log-group-name "$GROUP" \
+        --start-time 1798133400 --end-time 1798144200 \
+        --query-string "$1" --query queryId --output text) || return 1
+    while true; do
+        status=$(aws logs get-query-results --query-id "$id" \
+            --query status --output text) || return 1
+        case "$status" in
+            Complete) break ;;
+            Running|Scheduled) sleep 1 ;;
+            *) echo "Query status: $status"; return 1 ;;
+        esac
+    done
+    aws logs get-query-results --query-id "$id" \
+        --query 'results[*][?field!=`@ptr`].value' --output table
+}
+
+fred_query '
+fields @timestamp, rows_in, rows_out, rows_in - rows_out as excluded,
+       bytes_in, bytes_out, 100 * (1 - bytes_out / bytes_in) as reduction_pct
+| filter ispresent(rows_out) and bytes_in > 0
+| sort @timestamp asc
+'
+```
+
+| Source | Rows in | Rows out | Excluded | Bytes in | Bytes out | Reduction |
+|---|---:|---:|---:|---:|---:|---:|
+| Sample | 4 | 3 | 1 | 71 | 2,394 | −3,271.83% |
+| DGS10 | 16,951 | 16,228 | 723 | 268,121 | 123,671 | 53.87% |
+
+The historical result reproduced the earlier file measurements. Parquet's schema and encoding overhead dominated the tiny sample. The percentage measures the entire transformation, including excluded rows and schema changes. It cannot isolate compression efficiency.
+
+## Part B — Instrument the experimental functions
+
+### Exercise 4. Log one summary after each successful write
+
+We copied the December 24 implementation into `examples/lambda/20261225-cloudwatch-monitoring/`. The original lab remains available for comparison and rollback. The [source appendix](#source) contains the complete files used for the final implementation.
+
+The ingestion handler keeps its original return fields. It now prints JSON after S3 confirms the write. The transformation handler emits one completion record per accepted object. Both include `event`, `request_id`, `series_id`, `latest_observation`, `source`, `destination`, `rows_out`, `blank_yields`, `bytes_out` and `duration_ms`. We compute the latest usable date after excluding blanks.
+
+```python
+# Ingestion retains blanks in bronze. Only valid yields establish freshness.
+valid = data.dropna()
+latest_observation = valid.index.max().date().isoformat()
+
+# After a successful write, the handler does both.
+print(json.dumps(summary))
+return summary
+```
+
+Two simulated notifications reported 12,345 bytes because the test event supplied that number. Two real uploads of the same 71-byte sample had different Lambda request IDs but identical application messages. We added `s3_event`, `event_time`, `sequencer`, `version_id` and `is_sample` to the transformation summary. For the same bucket and key, compare the operation, version and sequencer when investigating [duplicate S3 notifications](https://aws.amazon.com/blogs/storage/manage-event-ordering-and-duplicate-events-with-amazon-s3-event-notifications/). A Lambda request ID identifies an invocation. It cannot identify a particular upstream write.
+
+The transformation still reads the current object at a fixed key. Event metadata describes the notification. If an overwrite occurs before the read, the handler could process a different snapshot. We did not implement version-specific reads.
+
+### Exercise 5. Measure operations, test offline and deploy
+
+`timing.py` uses `time.perf_counter()`, a clock for measuring elapsed time including network waits. Each `with measure(...)` block records one operation. We separated CSV cleaning from Parquet serialization to time them independently. The transformation timer covers one accepted object. Its total can include work outside the named timers.
+
+Run the offline checks in order. The first creates the reference Parquet file used by the ingestion check. The latter replaces Parameter Store, FRED and S3 with local test doubles. The handler checks exercise both approved keys, skipped events, invalid configuration, dependency verification and exceptions.
+
+```bash
+LAB=examples/lambda/20261225-cloudwatch-monitoring
+uv run python "$LAB/check_transform.py"
+uv run python "$LAB/check_handler.py"
+uv run python "$LAB/check_ingestion.py"
+uv run python "$LAB/build_packages.py"
+unzip -l "$LAB/build/fred-transform-layer-test.zip"
+unzip -l "$LAB/build/fred-download-layer-test.zip"
+```
+
+**Observed.** Five handler tests passed. The sample produced three rows and 2,394 bytes. The mocked pipeline matched the reference, and both archives passed offline checks. An early test process hung at shutdown after assertions passed. Reading the small diagnostic fixtures with `ParquetFile(...).read(use_threads=False)` gave clean exits.
+
+In **Lambda → Functions → Code → Upload from → .zip file**, deploy the consumer first. Match each archive's base name to the existing function. Retain the Python 3.14 x86_64 runtime, 512 MB setting, roles, environment variables, trigger and previously attached layers.
+
+| Order | Archive under `build/` | Handler | Observed bytes |
+|---|---|---|---:|
+| 1 | `fred-transform-layer-test.zip` | `lambda_function.lambda_handler` | 3,283 |
+| 2 | `fred-download-layer-test.zip` | `download_fred_lambda_function.lambda_handler` | 1,746 |
+
+Both ZIPs include `timing.py`. The transformation also needs `transform.py`. Confirm the bronze bucket and prefix (`BRONZE_BUCKET`, `BRONZE_PREFIX`) and the separate `SILVER_BUCKET` before invoking. The original layers supply the third-party dependencies.
+
+### Compare two manual runs
+
+On December 25 we invoked **fred-download-layer-test** twice with `{}`. Compare the returned summaries and retrieve downstream records soon after the tests.
+
+```bash
+aws logs tail "$GROUP" --since 1h --format short \
+    --filter-pattern '"transformation_completed"'
+```
+
+| Ingestion operation (ms) | First | Second |
+|---|---:|---:|
+| Imports | 9,594.462 | 0.012 |
+| Parameter Store | 627.785 | 93.361 |
+| FRED | 7,573.111 | 7,548.617 |
+| CSV generation | 482.777 | 461.044 |
+| S3 upload | 309.032 | 128.274 |
+| **Total** | **18,605.263** | **8,232.222** |
+
+The first invocation spent more time importing dependencies than fetching the series. The near-zero second import time is consistent with Python reusing loaded modules. The FRED call still took about 7.55 seconds. The second handler ran **55.8% faster**. A daily schedule cannot count on that reuse.
+
+| Transformation operation (ms) | First | Second |
+|---|---:|---:|
+| S3 download | 102.331 | 68.440 |
+| pandas cleaning | 358.192 | 132.269 |
+| Parquet serialization | 124.029 | 6.643 |
+| S3 upload | 113.040 | 105.630 |
+| Outside these four timers | 1,320.496 | 37.817 |
+| **Total** | **2,018.088** | **350.799** |
+
+The residual includes client creation. We did not isolate its share. Both notifications carried distinct sequencers and both transformations reported 16,951 input rows, 723 blanks and 16,228 output rows. Both latest valid dates were December 22. We did not establish whether FRED should have published a newer value by December 25.
+
+## Part C — Build and test the alert path
+
+### Exercise 6. Assemble the dashboard
+
+In **CloudWatch → Dashboards**, create a custom dashboard. We used **data-lake**, replacing the proposed name `FRED-Data-Lake`. Choose **CloudWatch → Metrics → Metrics Console → Line**. Select Invocations for the three FRED functions, **Sum**, **1 hour**, then create the widget and save the dashboard. Use a one-week range for sparse activity.
+
+We automated the remaining layout because pasting log queries into the Console was unreliable. The script previews locally without arguments. The `--apply` option reads the saved dashboard, writes a timestamped backup under `build/` before changes and submits the merged body. [PutDashboard replaces the entire body](https://docs.aws.amazon.com/cli/latest/reference/cloudwatch/put-dashboard.html). Review any existing dashboard with this name before applying.
+
+```bash
+uv run python "$LAB/check_dashboard.py"
+uv run python "$LAB/dashboard.py"
+uv run python "$LAB/dashboard.py" --apply
+```
+
+| Widget | What to look for |
+|---|---|
+| Lambda invocations | Hourly counts for the scheduled and experimental functions |
+| Maximum handler duration | Slowest handler in each hour |
+| Errors and throttles (two graphs) | Failed executions and rejected requests separately |
+| Recent DGS10 transformations | Latest valid date, rows in and out, blanks, bytes and duration |
+| Recent experimental errors | Recent messages matching error terms, useful for investigation |
+| DGS10 silver rows | Maximum snapshot count per minute, added in Part D |
+
+**Replaying the final script.** Our first successful update saved six widgets. The current script includes the seventh, which stays empty until the metric filter receives a fresh event. Running the script again skips existing widgets. The checks cover empty, partial and Console-created dashboards, a query migration and the six-to-seven-widget update.
+
+::: {.callout-note collapse="true"}
+## How we fixed two dashboard problems
+
+The first script required exactly one saved Invocations widget. AWS returned zero even though we had seen the graph in the Console. We changed the script to handle an empty dashboard and preserve existing positions when adding widgets.
+
+The transformation table then showed no data, even after refreshing. We replaced the original Boolean filter with a query using known fields.
+
+```text
+fields @timestamp, latest_observation, rows_in, rows_out, blank_yields, bytes_out, duration_ms
+| filter ispresent(rows_out) and source like "DGS10.csv"
+| sort @timestamp desc
+| limit 10
+```
+
+The script's optional `--check` runs this query for **December 25, 19:40–19:46 UTC**. It scanned nine events and returned the two transformations. The updated dashboard displayed both. We confirmed the fix without establishing why the earlier filter returned no results. Select a fresh time window for later tests.
+:::
+
+### Exercise 7. Subscribe to Lambda failures
+
+Create a **Standard** Amazon SNS topic called `fred-data-alerts` in N. Virginia. SNS distributes one published message to the topic's subscribers. Choose **Create subscription → Email**, supply your own address, follow the confirmation email and verify **Confirmed**. See [SNS email subscriptions](https://docs.aws.amazon.com/sns/latest/dg/sns-email-notifications.html).
+
+We configured one alarm per experimental function. The preceding chapter illustrated a five-minute period. Here we used one minute to observe the controlled failure over a shorter interval. The block below checks the topic before creating or updating the two named alarms. Review any existing alarms first.
+
+```bash
+(
+set -e
+export AWS_REGION=us-east-1
+account=$(aws sts get-caller-identity --query Account --output text)
+topic="arn:aws:sns:us-east-1:${account}:fred-data-alerts"
+confirmed=$(aws sns get-topic-attributes --topic-arn "$topic" \
+    --query Attributes.SubscriptionsConfirmed --output text)
+if [[ "$confirmed" == 0 ]]; then
+    echo "Confirm the subscription first."
+    exit 1
+fi
+
+for stage in download transform; do
+    aws cloudwatch put-metric-alarm \
+        --alarm-name "fred-${stage}-errors" \
+        --alarm-description "FRED ${stage} Lambda execution failure" \
+        --namespace AWS/Lambda --metric-name Errors \
+        --dimensions Name=FunctionName,Value="fred-${stage}-layer-test" \
+        --statistic Sum --period 60 --evaluation-periods 1 \
+        --datapoints-to-alarm 1 --threshold 1 \
+        --comparison-operator GreaterThanOrEqualToThreshold \
+        --treat-missing-data notBreaching --alarm-actions "$topic"
+done
+
+aws cloudwatch describe-alarms \
+    --alarm-names fred-download-errors fred-transform-errors \
+    --query 'MetricAlarms[].[AlarmName,StateValue,ActionsEnabled]' --output table
+)
+```
+
+One or more errors in a single minute can trigger an alarm. We used `notBreaching` because idle minutes are expected. Both alarms initially showed `INSUFFICIENT_DATA`. Wait for `OK` and check that actions are enabled. Only entry into `ALARM` sends an email in this configuration.
+
+### Exercise 8. Trigger a failure without writing to S3
+
+::: {.callout-warning}
+## Check the function name
+
+Use **fred-transform-layer-test** for both Console tests below. The same empty event starts a real download on the ingestion function. The failure test sends a real alert to confirmed subscribers.
+:::
+
+1. Create the synchronous test `MonitoringFailureTest` with `{}` and invoke it once. The transformation handler tries to iterate over `event["Records"]` before creating the S3 client. We observed `KeyError: 'Records'` at line 74.
+2. Inspect **CloudWatch → Alarms → All alarms** and the transformation alarm history. The email reported one error in the 08:54 minute on December 26. At **08:55:53 Chicago time** the state changed from `OK` to `ALARM`. The ingestion alarm remained `OK`. The email arrived after we saw the state change.
+3. Invoke the same transformation function with `{"check_layers": true}`. This diagnostic verifies a small in-memory Parquet round trip without S3. It reported `verified: true`, two rows and 2,382 bytes. We subsequently observed `OK`.
+
+The successful diagnostic verified the runtime and libraries. The alarm could also clear as the error aged out. Neither observation proves a new silver file was written. If an email is delayed, check the [alarm action history](https://docs.aws.amazon.com/cli/latest/reference/cloudwatch/describe-alarm-history.html) before repeating the test.
+
+```bash
+aws cloudwatch describe-alarm-history --alarm-name fred-transform-errors \
+    --history-item-type Action \
+    --query 'AlarmHistoryItems[].[Timestamp,HistorySummary]' --output table
+```
+
+## Part D — Monitor data quality
+
+### Exercise 9. Turn a log field into a metric
+
+A [CloudWatch Logs metric filter](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/MonitoringLogData.html) extracts a number from each matching incoming event. We used the completion event and the DGS10 filename so that the small synthetic file and the layer diagnostic could never masquerade as a historical refresh.
+
+```bash
+aws logs put-metric-filter --log-group-name "$GROUP" \
+    --filter-name fred-dgs10-silver-rows \
+    --filter-pattern '{ ($.event = "transformation_completed") && ($.source = "*DGS10.csv") && ($.rows_out = *) }' \
+    --metric-transformations '[
+        {"metricName":"SilverRows","metricNamespace":"FredDataLake",
+         "metricValue":"$.rows_out","unit":"Count"}
+    ]'
+
+aws logs describe-metric-filters --log-group-name "$GROUP" --output json
+```
+
+The filter publishes only for **new** matching log records. After confirming the filter, invoke **fred-download-layer-test** with `{}` once to refresh the experimental pipeline. Allow time for the notification, transformation and metric publication. In Bash on Linux, check the last 30 minutes.
+
+```bash
+aws cloudwatch get-metric-statistics \
+    --namespace FredDataLake --metric-name SilverRows \
+    --start-time "$(date -u -d '30 minutes ago' +%FT%TZ)" \
+    --end-time "$(date -u +%FT%TZ)" \
+    --period 60 --statistics Maximum --output table
+
+uv run python "$LAB/dashboard.py" --apply
+```
+
+**Observed on December 26 at 09:19 Chicago time.** The CLI returned `16228.0` with unit `Count`. We confirmed the seventh widget in the dashboard. If two writes each contain 16,228 rows in one minute, Sum would display 32,456. Maximum preserves the larger snapshot count. It can hide a later, smaller snapshot in the same minute, so inspect the individual log records when order matters.
+
+### Exercise 10. Design a missing-run check
+
+**Design only.** We did not deploy a monitoring Lambda, new schedules, heartbeat metrics or freshness alarms. Consider a disabled schedule. It generates no Lambda error, and the existing error alarm can stay green while the file ages.
+
+| Situation | Investigation |
+|---|---|
+| Refreshed today, last valid yield two days ago | Check weekends, holidays and the publication calendar before escalating. |
+| Refreshed today, last valid yield three weeks ago | Compare FRED availability with the CSV and the last valid observation in silver. |
+| No refresh by the weekday deadline, last yield three weeks ago | Prioritize schedule delivery, function errors and S3 writes. |
+
+We proposed a separate daily EventBridge Scheduler invocation at **4:30 PM America/Chicago**, 30 minutes after the weekday ingestion target. The grace period is a design choice. A named [schedule time zone](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html) follows daylight saving time.
+
+1. **Weekdays.** Use [S3 HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html) to check the original CSV's size and last modification against that day's expected refresh window. Publish `RefreshSuccessful` as 1 or 0. Record access errors separately from a confirmed missing object. A manual overwrite can satisfy this check.
+2. **Weekends.** Skip the weekday file requirement. Every day, publish `MonitoringHeartbeat = 1` after the monitor finishes its work, even if it found stale data. A crash before completion leaves the heartbeat absent.
+3. **Watch the monitor.** Alarm on an explicit failed refresh. Separately evaluate one complete Chicago calendar day of heartbeat data with missing data treated as `breaching`. This can delay detection until the day closes. A one-minute heartbeat alarm would falsely report failures between daily checks. See [alarm evaluation](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarm-evaluation.html) and [missing data rules](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarms-and-missing-data.html).
+4. **Future scheduled bronze-to-silver workflow.** Verify that silver was produced from the intended bronze snapshot, reconcile row counts and check the latest usable observation against a release calendar. Immutable keys or version-specific reads would help establish lineage. The current manual experiment has no weekday deadline.
+
+## Troubleshooting, cost and rollback
+
+| Symptom | First check |
+|---|---|
+| Blank bar chart or misleading connecting lines | Use a data table with hourly sums to distinguish gaps from recorded zeros. |
+| Fewer query results than stream records | Check the time zone, log group creation time and selected streams. |
+| New query works in the CLI but the widget stays empty | Inspect the saved widget query, dashboard range, Region and refresh status. |
+| Alarm email missing | Verify the confirmed endpoint, state transition and action history. A continuing ALARM state need not send another email. |
+| SilverRows absent | Check for a matching completion **after** filter creation. Use the exact namespace and no dimensions. |
+
+**Cost.** Logs Insights charges depend on data scanned. Keep the group selection and time window narrow, especially when dashboards refresh. Review log retention, custom metrics, dashboards, alarms and email delivery against current [CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/) and [SNS pricing](https://aws.amazon.com/sns/pricing/). The observed log groups used Standard with retention set to Never expire. We left retention unchanged.
+
+**Rollback plan, untested.** Preserve needed evidence. Restore the appropriate dashboard backup from `build/data-lake-*.json` after reviewing its contents. The first backup contained zero widgets. Remove only the lab's metric filter and experimental alarms if no longer needed. Review topic subscribers and other publishers before removing the lab subscription or topic. Restore the previous application ZIPs if rolling back instrumentation. This leaves earlier object writes in place. Preserve the original schedule, unrelated billing alarm and shared dependencies.
+
+### What remains open
+
+The two timed downloads cannot establish typical performance. A successful execution can still process stale data. Equal row counts cannot verify each yield. The next experiment should examine asynchronous retries and duplicate delivery with isolated test objects and traceable input versions.
+
+## Reproducible source files {#source}
+
+The expandable listings reproduce the files in `examples/lambda/20261225-cloudwatch-monitoring/`, including the dashboard updates made on December 26. Save the files together. Preserve the sample CSV's final newline and use LF line endings. Run `check_transform.py` first to generate `example.parquet`. The Python ZIP builder packages only the runtime files. IAM policy JSON here serves as an offline test fixture. The lab reused the existing permissions.
+
+### Lambda handlers and timing
+
+::: {.callout-note collapse="true"}
+## timing.py
+
+```python
+"""Measure elapsed time, including time spent waiting for network responses."""
+
+from contextlib import contextmanager
+from time import perf_counter
+
+
+def elapsed_ms(start):
+    return round((perf_counter() - start) * 1000, 3)
+
+
+@contextmanager
+def measure(timings, name):
+    """A 'with' block records one operation without suppressing failures."""
+    start = perf_counter()
+    yield
+    timings[name] = elapsed_ms(start)
+```
+:::
+
+::: {.callout-note collapse="true"}
+## download_fred_lambda_function.py
+
+```python
+"""Write the complete DGS10 series to the configured bronze test prefix."""
+
+import json
+import os
+from time import perf_counter
+
+from timing import elapsed_ms, measure
+
+SERIES_ID = "DGS10"
+
+
+def destination():
+    """Validate the destination before contacting AWS or FRED."""
+    bucket = os.environ.get("BRONZE_BUCKET", "").strip()
+    prefix = os.environ.get("BRONZE_PREFIX", "").strip().rstrip("/")
+    if not bucket or "/" in bucket:
+        raise ValueError("Set BRONZE_BUCKET to a bucket name without a path")
+    if not prefix or prefix.startswith("/") or "//" in prefix:
+        raise ValueError("Set BRONZE_PREFIX to a relative S3 prefix")
+    return bucket, f"{prefix}/{SERIES_ID}.csv"
+
+
+def download_series(timings):
+    with measure(timings, "imports_ms"):
+        import boto3
+        from fredapi import Fred
+
+    with measure(timings, "parameter_store_ms"):
+        parameter = boto3.client("ssm").get_parameter(
+            Name="FRED_API_KEY", WithDecryption=True
+        )
+    # FRED exceptions can include a URL containing the API key.
+    try:
+        with measure(timings, "fred_ms"):
+            fred = Fred(api_key=parameter["Parameter"]["Value"])
+            return fred.get_series(SERIES_ID)
+    except Exception as exc:
+        raise RuntimeError(f"FRED download failed ({type(exc).__name__})") from None
+
+
+def lambda_handler(event, context):
+    start = perf_counter()
+    timings = {}
+    bucket, key = destination()
+    data = download_series(timings)
+    valid = data.dropna()
+    if valid.empty:
+        raise ValueError("No usable DGS10 observations; leaving bronze unchanged")
+
+    # Keep blank yields in bronze, but exclude them from the freshness date.
+    with measure(timings, "csv_ms"):
+        csv = data.to_csv(
+            index_label="date", header=[SERIES_ID], date_format="%Y-%m-%d", na_rep=""
+        )
+        body = csv.encode("utf-8")
+
+    import boto3
+
+    with measure(timings, "s3_upload_ms"):
+        response = boto3.client("s3").put_object(
+            Bucket=bucket, Key=key, Body=body, ContentType="text/csv"
+        )
+
+    uri = f"s3://{bucket}/{key}"
+    summary = {
+        "event": "ingestion_completed",
+        "request_id": getattr(context, "aws_request_id", None),
+        "series_id": SERIES_ID,
+        "latest_observation": valid.index.max().date().isoformat(),
+        "source": "FRED",
+        "destination": uri,
+        "rows_out": len(data),
+        "bytes_out": len(body),
+        "blank_yields": len(data) - len(valid),
+        # Retain the original response fields for existing callers.
+        "status_code": response["ResponseMetadata"]["HTTPStatusCode"],
+        "observations": len(data),
+        "nonblank_yields": len(valid),
+        "bytes": len(body),
+        "s3_uri": uri,
+        **timings,
+        "duration_ms": elapsed_ms(start),
+    }
+    print(json.dumps(summary))
+    return summary
+```
+:::
+
+::: {.callout-note collapse="true"}
+## transform.py
+
+```python
+"""Turn a bronze DGS10 CSV into a complete silver Parquet snapshot."""
+
+from io import BytesIO
+
+import numpy as np
+import pandas as pd
+
+
+def transform(raw: bytes) -> bytes:
+    """Return just the Parquet bytes for the existing lab checks."""
+    silver, _ = clean_csv(raw)
+    return to_parquet(silver)
+
+
+def clean_csv(raw: bytes) -> tuple[pd.DataFrame, int]:
+    """Return sorted observations and the original bronze row count."""
+    # Keep blanks distinct from other text, such as an invalid rate of "N/A".
+    data = pd.read_csv(BytesIO(raw), dtype=str, keep_default_na=False)
+    if list(data.columns) != ["date", "DGS10"]:
+        raise ValueError("Expected date,DGS10")
+
+    dates = pd.to_datetime(data["date"], format="%Y-%m-%d", errors="raise")
+    if dates.isna().any():
+        raise ValueError("Missing observation date")
+
+    rates = data["DGS10"].str.strip()
+    keep = rates.ne("")
+    if not keep.any():
+        raise ValueError("No usable observations")
+    yields = pd.to_numeric(rates[keep], errors="raise").astype(float)
+    if not np.isfinite(yields).all():
+        raise ValueError("Expected finite yields")
+
+    # Use calendar dates and keep the original units (4.25 means 4.25%).
+    silver = pd.DataFrame({
+        "observation_date": dates[keep].dt.date,
+        "series_id": "DGS10",
+        "yield_percent": yields,
+    }).sort_values("observation_date")
+
+    return silver, len(data)
+
+
+def to_parquet(silver: pd.DataFrame) -> bytes:
+    # Returning bytes lets the same function work locally and inside Lambda.
+    return silver.to_parquet(engine="pyarrow", compression="snappy", index=False)
+```
+:::
+
+::: {.callout-note collapse="true"}
+## lambda_function.py
+
+```python
+"""Convert approved bronze DGS10 uploads to silver Parquet snapshots."""
+
+import json
+import os
+import sys
+from contextlib import closing
+from datetime import date
+from io import BytesIO
+from time import perf_counter
+from urllib.parse import unquote_plus
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from timing import elapsed_ms, measure
+from transform import clean_csv, to_parquet, transform
+
+BRONZE = "pritamdalal-data-lake-bronze"
+INPUTS = {"fred/event-test/example.csv", "fred/event-test/DGS10.csv"}
+
+
+def create_s3_client():
+    # The layer check can run without AWS credentials or a client.
+    import boto3
+
+    return boto3.client("s3")
+
+
+def check_layers():
+    # __file__ shows which copy Python imported when multiple paths are available.
+    report = {
+        "python": sys.version.split()[0],
+        "sys_path": sys.path,
+        "libraries": {
+            module.__name__: {"version": module.__version__, "path": module.__file__}
+            for module in (np, pd, pa)
+        },
+    }
+    print(json.dumps(report))
+
+    # Run the actual transformation and read the Parquet bytes back without S3.
+    raw = b"date,DGS10\n2026-12-22,4.31\n2026-12-21,\n2026-12-18,4.27\n"
+    body = transform(raw)
+    table = pq.ParquetFile(BytesIO(body)).read(use_threads=False)
+    expected = {
+        "observation_date": [date(2026, 12, 18), date(2026, 12, 22)],
+        "series_id": ["DGS10", "DGS10"],
+        "yield_percent": [4.27, 4.31],
+    }
+    if table.to_pydict() != expected:
+        raise ValueError("Parquet data did not match the expected DGS10 observations")
+
+    report["parquet"] = {"verified": True, "rows": table.num_rows, "bytes": len(body)}
+    print(json.dumps(report["parquet"]))
+    return report
+
+
+def lambda_handler(event, context):
+    if event.get("check_layers") is True:
+        return check_layers()
+
+    # S3's notification setup check has no Records array.
+    if event.get("Event") == "s3:TestEvent":
+        print(json.dumps({"event": "s3:TestEvent"}))
+        return
+
+    target = os.environ.get("SILVER_BUCKET", "").strip()
+    if not target or target == BRONZE or "/" in target:
+        raise ValueError("Set SILVER_BUCKET to a separate bucket name without a path")
+
+    s3 = None
+    for record in event["Records"]:
+        if record.get("eventSource") != "aws:s3" or not record["eventName"].startswith("ObjectCreated:"):
+            print("Skipped an event other than S3 object creation")
+            continue
+
+        source = record["s3"]
+        key = unquote_plus(source["object"]["key"])
+        if source["bucket"]["name"] != BRONZE or key not in INPUTS:
+            print("Skipped an unexpected bucket or key")
+            continue
+
+        # Measure each accepted object separately for multi-record events.
+        start = perf_counter()
+        timings = {}
+        if s3 is None:
+            s3 = create_s3_client()
+        # Read the current snapshot at this key. Let failures propagate to Lambda.
+        with measure(timings, "s3_download_ms"):
+            response = s3.get_object(Bucket=BRONZE, Key=key)
+            with closing(response["Body"]) as stream:
+                raw = stream.read()
+        with measure(timings, "pandas_ms"):
+            silver, rows_in = clean_csv(raw)
+        with measure(timings, "parquet_ms"):
+            body = to_parquet(silver)
+
+        output_key = key.removesuffix(".csv") + ".parquet"
+        with measure(timings, "s3_upload_ms"):
+            s3.put_object(
+                Bucket=target,
+                Key=output_key,
+                Body=body,
+                ContentType="application/vnd.apache.parquet",
+            )
+
+        # Notification metadata describes the event. A later overwrite may
+        # have changed the current object by the time we read the key.
+        summary = {
+            "event": "transformation_completed",
+            "request_id": getattr(context, "aws_request_id", None),
+            "s3_event": record["eventName"],
+            "event_time": record.get("eventTime"),
+            "sequencer": source["object"].get("sequencer"),
+            "version_id": source["object"].get("versionId"),
+            "series_id": "DGS10",
+            "is_sample": key.endswith("/example.csv"),
+            "latest_observation": silver["observation_date"].iloc[-1].isoformat(),
+            "source": f"s3://{BRONZE}/{key}",
+            "destination": f"s3://{target}/{output_key}",
+            "rows_in": rows_in,
+            "rows_out": len(silver),
+            "blank_yields": rows_in - len(silver),
+            "bytes_in": len(raw),
+            "bytes_out": len(body),
+            **timings,
+            "duration_ms": elapsed_ms(start),
+        }
+        print(json.dumps(summary))
+```
+:::
+
+### Offline fixtures and tests
+
+::: {.callout-note collapse="true"}
+## example.csv
+
+```text
+date,DGS10
+2026-12-22,4.31
+2026-12-18,4.27
+2026-12-21,
+2026-12-17,4.25
+```
+:::
+
+::: {.callout-note collapse="true"}
+## event_demo.py
+
+```python
+import json
+from urllib.parse import unquote_plus
+
+# Simulate an event generated by S3 when a CSV file is uploaded.
+event = {
+    "Records": [
+        {
+            "eventSource": "aws:s3",
+            "awsRegion": "us-east-1",
+            "eventName": "ObjectCreated:Put",
+            "s3": {
+                "bucket": {
+                    "name": "pritamdalal-data-lake-bronze"
+                },
+                "object": {
+                    "key": "fred%2Fevent-test%2FDGS10.csv",
+                    "size": 12345
+                }
+            }
+        }
+    ]
+}
+
+
+def print_event_details(event):
+    for record in event["Records"]:
+        event_name = record["eventName"]
+        source = record["s3"]
+        bucket = source["bucket"]["name"]
+        # Decode the event key once before using it with S3.
+        key = unquote_plus(source["object"]["key"])
+        size = source["object"]["size"]
+
+        print(f"Event Name: {event_name}")
+        print(f"Bucket: {bucket}")
+        print(f"Key: {key}")
+        print(f"Size: {size} bytes")
+        print(f"Bronze URI: s3://{bucket}/{key}")
+
+        # Preview the destination only. The transformation will write Parquet later.
+        if key.endswith(".csv"):
+            silver_key = key.removesuffix(".csv") + ".parquet"
+            print(f"Planned silver URI: s3://pritamdalal-data-lake-silver/{silver_key}")
+
+
+if __name__ == "__main__":
+    print(json.dumps(event, indent=4))
+    print_event_details(event)
+```
+:::
+
+::: {.callout-note collapse="true"}
+## ingestion-s3-policy.json
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "WriteBronzeEventTestDGS10",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::pritamdalal-data-lake-bronze/fred/event-test/DGS10.csv"
+    }
+  ]
+}
+```
+:::
+
+::: {.callout-note collapse="true"}
+## check_transform.py
+
+```python
+"""Run the lab offline with the sample CSV beside this script."""
+
+from datetime import date
+from io import BytesIO
+from pathlib import Path
+
+import pyarrow.parquet as pq
+
+from transform import transform
+
+
+def main():
+    source = Path(__file__).with_name("example.csv")
+    target = source.with_suffix(".parquet")
+    raw = source.read_bytes()
+    target.write_bytes(transform(raw))
+    table = pq.read_table(target)
+    assert table.to_pydict() == {
+        "observation_date": [date(2026, 12, day) for day in (17, 18, 22)],
+        "series_id": ["DGS10"] * 3,
+        "yield_percent": [4.25, 4.27, 4.31],
+    }
+    # Compare the data from two independent runs, including column types.
+    assert pq.read_table(BytesIO(transform(raw))).equals(table)
+    zero = transform(b"date,DGS10\n2026-12-17,0\n")
+    assert pq.read_table(BytesIO(zero))["yield_percent"].to_pylist() == [0.0]
+
+    for row in ["bad-date,4", ",4", "2026-12-17,invalid", "2026-12-17,"]:
+        try:
+            transform(f"date,DGS10\n{row}\n".encode())
+        except ValueError:
+            continue
+        raise AssertionError(f"Unexpectedly accepted {row!r}")
+
+    print(table.schema.remove_metadata())
+    print(table.to_pandas().to_string(index=False))
+    print(f"Verified {target.name} ({target.stat().st_size} bytes)")
+
+
+if __name__ == "__main__":
+    main()
+```
+:::
+
+::: {.callout-note collapse="true"}
+## check_handler.py
+
+```python
+"""Offline handler tests. Replace the AWS client before invoking the handler."""
+
+import json
+import os
+import unittest
+from contextlib import redirect_stdout
+from copy import deepcopy
+from io import BytesIO, StringIO
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pyarrow.parquet as pq
+
+import lambda_function as app
+from event_demo import event
+
+SILVER = "pritamdalal-data-lake-silver"
+SAMPLE = Path(__file__).with_name("example.csv").read_bytes()
+
+
+class HandlerTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, SILVER_BUCKET=SILVER))
+        self.client = self.enterContext(patch.object(app, "create_s3_client"))
+        self.s3 = self.client.return_value
+        self.s3.get_object.side_effect = lambda **kwargs: {"Body": BytesIO(SAMPLE)}
+        self.logs = self.enterContext(redirect_stdout(StringIO()))
+
+    def test_both_keys_and_overwrite(self):
+        upload = deepcopy(event)
+        sample = deepcopy(upload["Records"][0])
+        sample["s3"]["object"]["key"] = "fred%2Fevent-test%2Fexample.csv"
+        upload["Records"].extend([sample, sample])
+        record = upload["Records"][0]
+        record["eventTime"] = "2026-12-24T20:15:00Z"
+        record["s3"]["object"].update(sequencer="A1", versionId="v1")
+        app.lambda_handler(upload, Mock(aws_request_id="test-transform"))
+        logs = [json.loads(line) for line in self.logs.getvalue().splitlines()]
+        self.assertEqual(len(logs), 3)
+        self.assertEqual(logs[0]["sequencer"], "A1")
+        self.assertEqual(logs[0]["version_id"], "v1")
+        self.assertEqual(logs[0]["event_time"], record["eventTime"])
+        self.assertIsNone(logs[1]["version_id"])
+        self.assertEqual(self.s3.put_object.call_count, 3)
+        for i, name in enumerate(["DGS10", "example", "example"]):
+            log = logs[i]
+            self.assertEqual(log["event"], "transformation_completed")
+            self.assertEqual(log["request_id"], "test-transform")
+            self.assertEqual(log["is_sample"], name == "example")
+            for field in ("s3_download_ms", "pandas_ms", "parquet_ms", "s3_upload_ms"):
+                self.assertTrue(0 <= log[field] <= log["duration_ms"])
+            key = f"fred/event-test/{name}"
+            self.assertEqual(self.s3.get_object.call_args_list[i].kwargs,
+                             {"Bucket": app.BRONZE, "Key": key + ".csv"})
+            write = self.s3.put_object.call_args_list[i].kwargs
+            self.assertEqual(write["Bucket"], SILVER)
+            self.assertEqual(write["Key"], key + ".parquet")
+            table = pq.ParquetFile(BytesIO(write["Body"])).read(use_threads=False)
+            self.assertEqual(table["yield_percent"].to_pylist(), [4.25, 4.27, 4.31])
+            self.assertEqual((logs[i]["rows_in"], logs[i]["rows_out"]), (4, 3))
+            self.assertEqual(logs[i]["bytes_out"], len(write["Body"]))
+
+    def test_skip_unexpected_inputs(self):
+        app.lambda_handler({"Event": "s3:TestEvent"}, None)
+        upload = deepcopy(event)
+        record = upload["Records"][0]
+        record["s3"]["bucket"]["name"] = SILVER
+        app.lambda_handler(upload, None)
+        record["s3"]["bucket"]["name"] = app.BRONZE
+        for key in ["fred/event-test/DGS2.csv", "elsewhere/example.csv"]:
+            record["s3"]["object"]["key"] = key
+            app.lambda_handler(upload, None)
+        self.client.assert_not_called()
+
+    def test_configuration(self):
+        for target in ["", app.BRONZE, "s3://" + SILVER]:
+            os.environ["SILVER_BUCKET"] = target
+            with self.assertRaises(ValueError):
+                app.lambda_handler(event, None)
+        self.client.assert_not_called()
+
+    def test_layer_check(self):
+        self.assertTrue(app.lambda_handler({"check_layers": True}, None)["parquet"]["verified"])
+        self.client.assert_not_called()
+
+    def test_failures_propagate(self):
+        self.s3.get_object.side_effect = PermissionError()
+        with self.assertRaises(PermissionError):
+            app.lambda_handler(event, None)
+        self.s3.get_object.side_effect = [{"Body": BytesIO(b"date,DGS10\n2026-12-22,bad\n")},
+                                          {"Body": BytesIO(SAMPLE)}]
+        with self.assertRaises(ValueError):
+            app.lambda_handler(event, None)
+        self.s3.put_object.assert_not_called()
+        self.s3.put_object.side_effect = PermissionError()
+        with self.assertRaises(PermissionError):
+            app.lambda_handler(event, None)
+        self.assertEqual(self.logs.getvalue(), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
+```
+:::
+
+::: {.callout-note collapse="true"}
+## check_ingestion.py
+
+```python
+"""Offline pipeline check with mocked Parameter Store, FRED and S3."""
+import json
+import os
+import sys
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
+from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.parse import quote_plus
+
+import pandas as pd
+import pyarrow.parquet as pq
+
+import download_fred_lambda_function as ingest
+import lambda_function as transform
+
+
+def main():
+    folder = Path(__file__).resolve().parent
+    policy = json.loads((folder / "ingestion-s3-policy.json").read_text())
+    settings = {
+        "BRONZE_BUCKET": transform.BRONZE,
+        "BRONZE_PREFIX": "fred/event-test/",
+        "SILVER_BUCKET": "pritamdalal-data-lake-silver",
+    }
+    ssm, s3, fredapi, boto3 = Mock(), Mock(), Mock(), Mock()
+    boto3.client.side_effect = {"ssm": ssm, "s3": s3}.__getitem__
+    ssm.get_parameter.return_value = {"Parameter": {"Value": object()}}
+    s3.put_object.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+    get_series = fredapi.Fred.return_value.get_series
+    sample = (folder / "example.csv").read_bytes()
+    series = pd.read_csv(BytesIO(sample), parse_dates=["date"], index_col="date")["DGS10"]
+
+    with patch.dict(sys.modules, {"boto3": boto3, "fredapi": fredapi}), patch.dict(
+        os.environ, settings
+    ):
+        for variable in ("BRONZE_PREFIX", "BRONZE_BUCKET"):
+            with patch.dict(os.environ, {variable: ""}):
+                try:
+                    ingest.lambda_handler({}, None)
+                except ValueError:
+                    continue
+                raise AssertionError("Missing destination accepted")
+        boto3.client.assert_not_called()
+        get_series.return_value = series.dropna().iloc[:0]
+        try:
+            ingest.lambda_handler({}, None)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Empty input accepted")
+        s3.put_object.assert_not_called()
+
+        get_series.return_value = series
+        context = Mock(aws_request_id="test-ingestion")
+        with redirect_stdout(StringIO()) as output:
+            result = ingest.lambda_handler({}, context)
+        assert json.loads(output.getvalue()) == result
+        assert result["request_id"] == "test-ingestion"
+        assert result["event"] == "ingestion_completed"
+        assert result["latest_observation"] == "2026-12-22"
+        assert result["blank_yields"] == 1
+        assert result["rows_out"] == 4 and result["bytes_out"] == len(sample)
+        for field in ("imports_ms", "parameter_store_ms", "fred_ms", "csv_ms", "s3_upload_ms"):
+            assert 0 <= result[field] <= result["duration_ms"]
+        bronze = s3.put_object.call_args.kwargs
+        bucket, key = bronze["Bucket"], bronze["Key"]
+        assert policy["Statement"][0]["Resource"] == f"arn:aws:s3:::{bucket}/{key}"
+        assert bronze["Body"] == sample
+        assert result["observations"] == 4 and result["nonblank_yields"] == 3
+        print(result)
+
+        # Simulate the notification from the actual mocked write.
+        record = {
+            "eventSource": "aws:s3",
+            "eventName": "ObjectCreated:Put",
+            "s3": {"bucket": {"name": bucket}, "object": {"key": quote_plus(key)}},
+        }
+        s3.get_object.return_value = {"Body": BytesIO(bronze["Body"])}
+        with redirect_stdout(StringIO()) as output:
+            transform.lambda_handler({"Records": [record]}, None)
+        log = json.loads(output.getvalue())
+        assert log["source"] == result["destination"]
+        assert log["rows_in"] == result["rows_out"]
+        assert log["bytes_in"] == result["bytes_out"]
+        assert log["latest_observation"] == result["latest_observation"]
+        assert log["blank_yields"] == result["blank_yields"]
+        s3.get_object.assert_called_once_with(Bucket=bucket, Key=key)
+        assert s3.put_object.call_count == 2
+        silver = s3.put_object.call_args.kwargs
+        assert silver["Bucket"] == settings["SILVER_BUCKET"]
+        assert silver["Key"] == "fred/event-test/DGS10.parquet"
+        assert pq.read_table(BytesIO(silver["Body"])).equals(pq.read_table(folder / "example.parquet"))
+        print("Silver table matches the reference.")
+
+        # A newer blank date must not advance the freshness indicator.
+        get_series.return_value = series.copy()
+        get_series.return_value.loc[pd.Timestamp("2026-12-23")] = float("nan")
+        with redirect_stdout(StringIO()):
+            assert ingest.lambda_handler({}, None)["latest_observation"] == "2026-12-22"
+
+        get_series.side_effect = ValueError("private request details")
+        with redirect_stdout(StringIO()) as output:
+            try:
+                ingest.lambda_handler({}, None)
+            except RuntimeError as exc:
+                assert "private" not in str(exc) and exc.__suppress_context__
+            else:
+                raise AssertionError("FRED failure did not propagate")
+        assert not output.getvalue()
+
+
+if __name__ == "__main__":
+    main()
+```
+:::
+
+### Deployment and dashboard
+
+::: {.callout-note collapse="true"}
+## build_packages.py
+
+```python
+"""Build code-only Lambda ZIPs. Existing layers supply the dependencies."""
+
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+
+folder = Path(__file__).resolve().parent
+packages = {
+    "fred-download-layer-test": ["download_fred_lambda_function.py", "timing.py"],
+    "fred-transform-layer-test": ["lambda_function.py", "transform.py", "timing.py"],
+}
+
+
+def main():
+    build = folder / "build"
+    build.mkdir(exist_ok=True)
+    for function, files in packages.items():
+        path = build / f"{function}.zip"
+        with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
+            for name in files:
+                archive.write(folder / name, name)
+        with ZipFile(path) as archive:
+            for name in files:
+                assert archive.read(name) == (folder / name).read_bytes()
+        print(path.name, path.stat().st_size, "bytes")
+
+
+if __name__ == "__main__":
+    main()
+```
+:::
+
+::: {.callout-note collapse="true"}
+## dashboard.py
+
+```python
+"""Extend the saved Console dashboard. Run without arguments for an offline preview."""
+
+import argparse
+import json
+import subprocess
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+NAME = "data-lake"
+REGION = "us-east-1"
+FUNCTIONS = ["fred-download-test", "fred-download-layer-test", "fred-transform-layer-test"]
+
+
+OLD_FILTER = 'filter event = "transformation_completed" and is_sample = false'
+TRANSFORM_QUERY = """fields @timestamp, latest_observation, rows_in, rows_out, blank_yields, bytes_out, duration_ms
+| filter ispresent(rows_out) and source like "DGS10.csv"
+| sort @timestamp desc
+| limit 10"""
+
+
+def check_query():
+    """Check the two known Dec 25 runs independently of the dashboard time picker."""
+    def run(*args):
+        command = ["aws", "logs", *args, "--region", REGION, "--output", "json", "--no-cli-pager"]
+        return json.loads(subprocess.check_output(command, text=True))
+
+    start = datetime(2026, 12, 25, 19, 40, tzinfo=timezone.utc)
+    seconds = int(start.timestamp())
+    query = run("start-query", "--log-group-name", f"/aws/lambda/{FUNCTIONS[2]}",
+                "--start-time", str(seconds), "--end-time", str(seconds + 360),
+                "--query-string", TRANSFORM_QUERY)
+    for _ in range(30):
+        result = run("get-query-results", "--query-id", query["queryId"])
+        if result["status"] == "Complete":
+            print("Dec 25 query rows:", len(result["results"]),
+                  "events scanned:", result.get("statistics", {}).get("recordsScanned"))
+            for row in result["results"]:
+                print({item["field"]: item["value"] for item in row if item["field"] != "@ptr"})
+            return
+        if result["status"] not in ("Running", "Scheduled"):
+            raise SystemExit("Query status: " + result["status"])
+        time.sleep(1)
+    raise SystemExit("Query still pending after 30 seconds.")
+
+
+def graph(metric, statistic, title):
+    return {
+        "type": "metric",
+        "properties": {
+            "title": title,
+            "region": REGION,
+            "view": "timeSeries",
+            "period": 3600,
+            "stat": statistic,
+            "metrics": [
+                ["AWS/Lambda", metric, "FunctionName", name] for name in FUNCTIONS
+            ],
+        },
+    }
+
+
+def logs(title, functions, query):
+    sources = " | ".join(f"SOURCE '/aws/lambda/{name}'" for name in functions)
+    return {
+        "type": "log",
+        "properties": {
+            "title": title,
+            "region": REGION,
+            "view": "table",
+            "query": sources + "\n| " + query,
+        },
+    }
+
+
+def matches(widget, desired):
+    if widget.get("type") != desired["type"]:
+        return False
+    props = widget.get("properties", {})
+    expected = desired["properties"]
+    if props.get("region", REGION) != REGION:
+        return False
+    if desired["type"] == "log":
+        return props.get("title") == expected["title"] or props.get("query") == expected["query"]
+
+    series = set()
+    previous = []
+    for row in props.get("metrics", []):
+        fields = [value for value in row if isinstance(value, str)]
+        for index, value in enumerate(fields):
+            if value == "." and index < len(previous):
+                fields[index] = previous[index]
+        if fields:
+            previous = fields
+            series.add(tuple(fields))
+    return all(tuple(row) in series for row in expected["metrics"])
+
+
+def extend(body):
+    widgets = body.setdefault("widgets", [])
+    desired = [
+        graph("Invocations", "Sum", "FRED - Lambda Invocations"),
+        graph("Duration", "Maximum", "Maximum handler duration (ms)"),
+        graph("Errors", "Sum", "Lambda errors"),
+        graph("Throttles", "Sum", "Lambda throttles"),
+        logs("Recent DGS10 transformations", [FUNCTIONS[2]], TRANSFORM_QUERY),
+        logs("Recent error records | experimental functions", FUNCTIONS[1:],
+             'filter @message like /ERROR|Exception|Traceback|Task timed out|Status: (error|timeout)/\n'
+             '| fields @timestamp, @log, @requestId, @message\n'
+             '| sort @timestamp desc\n| limit 10'),
+        # The filter emits a dimensionless snapshot count. Summing repeated
+        # transformations would incorrectly count the same observations twice.
+        {
+            "type": "metric",
+            "properties": {
+                "title": "DGS10 silver rows (maximum per minute)",
+                "region": REGION,
+                "view": "timeSeries",
+                "period": 60,
+                "stat": "Maximum",
+                "metrics": [["FredDataLake", "SilverRows"]],
+                "legend": {"position": "bottom"},
+            },
+        },
+    ]
+    # Migrate only the previous lab query, retaining any custom edits.
+    updated = False
+    for widget in widgets:
+        props = widget.get("properties", {})
+        if widget.get("type") != "log" or props.get("region", REGION) != REGION:
+            continue
+        old = (f"SOURCE '/aws/lambda/{FUNCTIONS[2]}'" + " | " + OLD_FILTER
+               + " | " + TRANSFORM_QUERY.splitlines()[0] + " | sort @timestamp desc | limit 10")
+        if " ".join(props.get("query", "").split()) == old:
+            props["query"] = logs("", [FUNCTIONS[2]], TRANSFORM_QUERY)["properties"]["query"]
+            updated = True
+    # Console exports may include text widgets and use "." for repeated
+    # namespace, metric or dimension values. Match the series, not the title.
+    missing = [item for item in desired if not any(matches(w, item) for w in widgets)]
+    if not missing:
+        return updated
+
+    # Preserve existing positions. Place new rows below the lowest widget.
+    # If positions were omitted, let CloudWatch auto-place the new widgets too.
+    positioned = all("y" in w and "x" in w for w in widgets)
+    y = max((w.get("y", 0) + w.get("height", 6) for w in widgets), default=0)
+    x = 0
+    for widget in missing:
+        is_lambda = widget["type"] == "metric" and widget["properties"]["metrics"][0][0] == "AWS/Lambda"
+        width = 12 if is_lambda else 24
+        if x + width > 24:
+            x, y = 0, y + 6
+        widget.update(width=width, height=6)
+        if positioned:
+            widget.update(x=x, y=y)
+        widgets.append(widget)
+        x += width
+    body.setdefault("start", "-P7D")
+    body.setdefault("periodOverride", "inherit")
+    return True
+
+
+def aws(operation, *args):
+    command = ["aws", "cloudwatch", operation, "--region", REGION,
+               "--dashboard-name", NAME, "--output", "json", "--no-cli-pager", *args]
+    return json.loads(subprocess.check_output(command, text=True))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply", action="store_true", help="Back up and update the AWS dashboard")
+    parser.add_argument("--check", action="store_true", help="Query the Dec 25 test window in AWS")
+    args = parser.parse_args()
+    if args.check:
+        check_query()
+        if not args.apply:
+            return
+    if not args.apply:
+        preview = {"widgets": [graph("Invocations", "Sum", "FRED - Lambda Invocations")]}
+        extend(preview)
+        print(json.dumps(preview, indent=2))
+        return
+
+    original = aws("get-dashboard")["DashboardBody"]
+    body = json.loads(original)
+    before = len(body.get("widgets", []))
+    print(f"Dashboard {NAME}: {before} saved widgets")
+    if not extend(body):
+        print("All lab widgets already present. No changes.")
+        return
+
+    if len(body["widgets"]) == before:
+        print("Updating transformation query in place.")
+    else:
+        print("Adding widgets:", len(body["widgets"]) - before)
+    folder = Path(__file__).resolve().parent / "build"
+    folder.mkdir(exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = folder / f"{NAME}-{stamp}.json"
+    backup.write_text(original, encoding="utf-8")
+    print("Backup saved to", backup)
+    result = aws("put-dashboard", "--dashboard-body", json.dumps(body))
+    for message in result.get("DashboardValidationMessages", []):
+        print("CloudWatch validation:", message)
+    saved = json.loads(aws("get-dashboard")["DashboardBody"])
+    print("Saved widget count:", len(saved["widgets"]))
+
+
+if __name__ == "__main__":
+    main()
+```
+:::
+
+::: {.callout-note collapse="true"}
+## check_dashboard.py
+
+```python
+"""Offline regression checks for the dashboard merge."""
+import unittest
+from copy import deepcopy
+
+import dashboard
+
+
+class DashboardTests(unittest.TestCase):
+    def test_empty_and_repeat(self):
+        body = {"widgets": []}
+        self.assertTrue(dashboard.extend(body))
+        self.assertEqual(len(body["widgets"]), 7)
+        saved = deepcopy(body)
+        self.assertFalse(dashboard.extend(body))
+        self.assertEqual(body, saved)
+
+    def test_add_silver_rows_to_existing_six(self):
+        body = {"widgets": []}
+        dashboard.extend(body)
+        body["widgets"].pop()
+        original = deepcopy(body["widgets"])
+        self.assertEqual(len(original), 6)
+        self.assertTrue(dashboard.extend(body))
+        self.assertEqual(body["widgets"][:-1], original)
+        widget = body["widgets"][-1]
+        self.assertEqual((widget["x"], widget["y"], widget["width"]), (0, 24, 24))
+        props = widget["properties"]
+        self.assertEqual(props["metrics"], [["FredDataLake", "SilverRows"]])
+        self.assertEqual((props["stat"], props["period"]), ("Maximum", 60))
+        self.assertFalse(dashboard.extend(body))
+
+    def test_console_layout(self):
+        graph = dashboard.graph("Invocations", "Sum", "My label")
+        graph.update(x=0, y=3, width=24, height=7)
+        rows = graph["properties"]["metrics"]
+        for row in rows[1:]:
+            row[:3] = [".", ".", "."]
+            row.append({"visible": True})
+        banner = {"type": "text", "properties": {"markdown": "Notes"},
+                  "x": 0, "y": 0, "width": 24, "height": 3}
+        body = {"widgets": [banner, graph], "start": "-P3D"}
+        original = deepcopy(body)
+        dashboard.extend(body)
+        self.assertEqual(body["widgets"][:2], original["widgets"])
+        self.assertEqual(body["start"], "-P3D")
+        self.assertEqual(len(body["widgets"]), 8)
+        self.assertTrue(all(w["y"] >= 10 for w in body["widgets"][2:]))
+        self.assertFalse(dashboard.extend(body))
+
+    def test_update_query_only(self):
+        body = {"widgets": []}
+        dashboard.extend(body)
+        expected = deepcopy(body)
+        props = body["widgets"][4]["properties"]
+        props["query"] = (
+            "SOURCE '/aws/lambda/fred-transform-layer-test'\n"
+            '| filter event = "transformation_completed" and is_sample = false\n'
+            '| fields @timestamp, latest_observation, rows_in, rows_out, blank_yields, '
+            'bytes_out, duration_ms\n| sort @timestamp desc\n| limit 10'
+        )
+        self.assertTrue(dashboard.extend(body))
+        self.assertEqual(body, expected)
+        self.assertFalse(dashboard.extend(body))
+        props["query"] = "custom"
+        self.assertFalse(dashboard.extend(body))
+        self.assertEqual(props["query"], "custom")
+
+    def test_partial_dashboard(self):
+        graph = dashboard.graph("Errors", "Sum", "Existing errors")
+        body = {"widgets": [graph]}
+        dashboard.extend(body)
+        self.assertEqual(len(body["widgets"]), 7)
+        self.assertIs(body["widgets"][0], graph)
+        self.assertFalse(dashboard.extend(body))
+
+
+if __name__ == "__main__":
+    unittest.main()
+```
+:::

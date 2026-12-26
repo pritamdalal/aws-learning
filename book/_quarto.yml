@@ -8,9 +8,14 @@ book:
   chapters:
     - index.qmd
     - chapters/cloudshell/20261219-uv-cloudshell-cheatsheet.qmd
+    - chapters/general/20261217-20261218-aws-data-lake-foundations-reading-guide.qmd
     - chapters/lambda/20261219-lab-first-lambda-function.qmd
     - chapters/lambda/20261220-lambda-layers.qmd
     - chapters/lambda/20261222-lab-lambda-layer-deployment.qmd
+    - chapters/lambda/20261223-s3-event-notifications-and-lambda.qmd
+    - chapters/lambda/20261224-lab-s3-event-driven-lambda.qmd
+    - chapters/lambda/20261224-monitoring-a-serverless-data-pipeline.qmd
+    - chapters/lambda/20261226-lab-monitoring-a-serverless-data-pipeline.qmd
     - references/references.qmd
 
 bibliography: references/references.bib

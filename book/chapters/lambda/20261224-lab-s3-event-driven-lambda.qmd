@@ -1,0 +1,1120 @@
+---
+execute:
+  enabled: false
+code-overflow: wrap
+---
+
+# Lab: S3 Events and Lambda
+
+## What did the pipeline prove?
+
+**Question.** Can one manual invocation download the 10-year Treasury yield series (DGS10) from FRED, trigger a second Lambda through S3, and produce a clean Parquet file whose values we can independently verify?
+
+**Answer.** Yes. On December 24, 2026, the ingestion function wrote 16,951 dated rows to bronze. The transformation removed 723 blank yields. All **16,228** remaining dates and yields matched the downloaded silver file in chronological order. The silver object was **53.87% smaller** than the CSV. These are measurements of this run. A later FRED download can have different values and row counts.
+
+The [S3 notifications chapter](20261223-s3-event-notifications-and-lambda.qmd) introduced the trigger with a CSV under `layer-test/`. In this lab we redirect the manual download to `fred/event-test/` in a dedicated bronze bucket. We keep the raw CSV there and write **Apache Parquet** to silver. Parquet stores data by column and records each column's type, so a reader can recover dates and numeric yields without parsing text. PyArrow is the Python library that pandas uses here to write Parquet.
+
+| Stage | What happened | Evidence |
+|---|---|---|
+| Ingest | A manual invocation with `{}` fetched DGS10 and wrote the CSV. | Downloaded bronze object, 268,121 bytes |
+| Notify | The bronze bucket sent an object creation event to Lambda. | Real uploads and an overwrite produced distinct invocation IDs |
+| Transform | pandas cleaned the rows and PyArrow wrote a typed, Snappy-compressed Parquet file. | Downloaded silver object, 123,671 bytes |
+| Reconcile | A separate reader compared each date and yield with the source CSV. | No missing valid dates, extra rows, duplicates or changed yields |
+
+```text
+Manual invocation → fred-download-layer-test ← FRED and Parameter Store
+                              ↓
+       pritamdalal-data-lake-bronze / fred/event-test/DGS10.csv
+                              ↓  S3 ObjectCreated notification
+                    fred-transform-layer-test
+                              ↓
+       pritamdalal-data-lake-silver / fred/event-test/DGS10.parquet
+```
+
+**Bronze** holds the CSV produced by the ingestion code, including blank yields. **Silver** holds the cleaned analytical dataset. Both use fixed keys in this experiment. Each successful refresh replaces the current snapshot. The original scheduled ingestion function and its schedule were outside the experiment.
+
+## Prepare the experiment
+
+### Establish the baseline
+
+We used the AWS console in `us-east-1`, two same-account buckets and the manual ingestion Lambda from the [Lambda layer deployment lab](20261222-lab-lambda-layer-deployment.qmd). Both buckets initially had no event notifications and EventBridge delivery was off. Direct S3 notifications were sufficient. The table shows the settings after the final deployment.
+
+| Setting | Ingestion | Transformation |
+|---|---|---|
+| Function | `fred-download-layer-test` | `fred-transform-layer-test` |
+| Role | `lambda-fred-download-layer-test-role` | `lambda-fred-transform-layer-test-role` |
+| Handler | `download_fred_lambda_function.lambda_handler` | `lambda_function.lambda_handler` |
+| Runtime | Python 3.14, x86_64 | Python 3.14, x86_64 |
+| Memory | 512 MB | 512 MB, initially 128 MB |
+| Layers in merge order | `fred-python-dependencies:1` | `fred-python-dependencies:1`, then `pyarrow-parquet:1` |
+
+For a fresh setup, use a dedicated manual ingestion function with enough timeout for the FRED request. Its role needs logging, permission to read the existing `FRED_API_KEY` parameter from Systems Manager Parameter Store and any required decryption permission. Never put the value in code, logs or test events. The transformation role needs no FRED access. We retained the manual function's previous test-key permission for rollback.
+
+::: {.callout-warning}
+## Before repeating a live run
+
+The AWS steps can incur charges and replace existing test data. Check the four test keys, encryption settings and downstream notifications first. If the lab is already deployed, inspect the existing rule and avoid creating a second overlapping one. Use isolated names for a fresh replay and substitute them consistently in code, IAM and configuration. Customer-managed KMS keys may require additional permissions. Keep the scheduled function untouched.
+:::
+
+### Prepare a local workspace
+
+Run the shell examples from the project root until the first `cd`. The lab shares the root uv environment (Python 3.15.2 during the run). The separate Lambda build targets Linux Python 3.14. The complete source listings are embedded below, including the intermediate handlers recovered from their ZIPs. Rendering this document does not execute them.
+
+```bash
+uv sync --locked
+cd examples/lambda/20261224-s3-triggered-lambda
+mkdir -p build/bronze build/silver build/diagnostic build/layer-check
+```
+
+Use a fresh working copy when rebuilding archives. The examples use Bash and the `zip` utility. The local diagnostic and final packages have different handlers with the same filename, so keep the diagnostic sources inside their respective build directories. The final applications and offline checks live at the lab root.
+
+## Prove delivery before granting object access
+
+First isolate the trigger from the data processing. A simulated event tests the parser. An actual upload tests delivery. Once both work, a failure to read the object is easier to trace to the key, execution role or encryption settings.
+
+### Decode a simulated notification
+
+Save the following as `event_demo.py`. Run `uv run python event_demo.py`. The S3 event contains a location and metadata. Reading the CSV requires a separate API request. Decode the key once with `unquote_plus` because the [S3 message format](https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-content-structure.html) encodes spaces as `+` and a literal plus as `%2B`. The resulting key is `fred/event-test/DGS10.csv`.
+
+::: {.callout-note collapse="true"}
+## event_demo.py
+
+```python
+import json
+from urllib.parse import unquote_plus
+
+# Simulate an event generated by S3 when a CSV file is uploaded.
+event = {
+    "Records": [
+        {
+            "eventSource": "aws:s3",
+            "awsRegion": "us-east-1",
+            "eventName": "ObjectCreated:Put",
+            "s3": {
+                "bucket": {
+                    "name": "pritamdalal-data-lake-bronze"
+                },
+                "object": {
+                    "key": "fred%2Fevent-test%2FDGS10.csv",
+                    "size": 12345
+                }
+            }
+        }
+    ]
+}
+
+
+def print_event_details(event):
+    for record in event["Records"]:
+        event_name = record["eventName"]
+        source = record["s3"]
+        bucket = source["bucket"]["name"]
+        # Decode the event key once before using it with S3.
+        key = unquote_plus(source["object"]["key"])
+        size = source["object"]["size"]
+
+        print(f"Event Name: {event_name}")
+        print(f"Bucket: {bucket}")
+        print(f"Key: {key}")
+        print(f"Size: {size} bytes")
+        print(f"Bronze URI: s3://{bucket}/{key}")
+
+        # Preview the destination only. The transformation will write Parquet later.
+        if key.endswith(".csv"):
+            silver_key = key.removesuffix(".csv") + ".parquet"
+            print(f"Planned silver URI: s3://pritamdalal-data-lake-silver/{silver_key}")
+
+
+if __name__ == "__main__":
+    print(json.dumps(event, indent=4))
+    print_event_details(event)
+```
+:::
+
+### Create a logging-only function
+
+In IAM create the transformation role listed above with Lambda as its trusted service and attach `AWSLambdaBasicExecutionRole`. In Lambda choose **Create function → Author from scratch**, select the existing role and use the runtime in the baseline table. Start with 128 MB, a three-second timeout and no layers. Save the diagnostic source below as `build/diagnostic/lambda_function.py`.
+
+::: {.callout-note collapse="true"}
+## diagnostic.zip → lambda_function.py
+
+```python
+"""Log S3 upload metadata without reading or writing any objects."""
+
+import json
+from urllib.parse import unquote_plus
+
+
+def lambda_handler(event, context):
+    # S3's notification setup check has no Records array.
+    if event.get("Event") == "s3:TestEvent":
+        print(json.dumps({"event": "s3:TestEvent"}))
+        return
+
+    for record in event["Records"]:
+        source = record["s3"]
+        details = {
+            "event": record["eventName"],
+            "bucket": source["bucket"]["name"],
+            "key": unquote_plus(source["object"]["key"]),
+            "bytes": source["object"]["size"],
+        }
+        print(json.dumps(details))
+```
+:::
+
+```bash
+zip -j diagnostic.zip build/diagnostic/lambda_function.py
+```
+
+In **Code → Upload from → .zip file**, upload `diagnostic.zip`. Verify the handler setting. Save the following private console event as `S3PutDGS10` and invoke twice. The [Lambda console test](https://docs.aws.amazon.com/lambda/latest/dg/testing-functions.html) exercises parsing independently of S3.
+
+```json
+{"Records":[{"eventSource":"aws:s3","awsRegion":"us-east-1",
+  "eventName":"ObjectCreated:Put","s3":{
+    "bucket":{"name":"pritamdalal-data-lake-bronze"},
+    "object":{"key":"fred%2Fevent-test%2FDGS10.csv","size":12345}
+  }}]}
+```
+
+We saw the decoded key and the simulated 12,345 bytes in CloudWatch. The handler returned `null` because it only printed the fields. A setup message with `Event` equal to `s3:TestEvent` uses a different structure. Neither simulation proves upload delivery. **Once the final handler is deployed, this saved upload event can perform real S3 reads and writes.**
+
+### Connect the bronze bucket
+
+In the function overview choose **Add trigger → S3**. Select the bronze bucket, **All object create events**, prefix `fred/event-test/` and suffix `.csv`. Review the recursion warning. Only the bronze bucket triggers this function, and the output goes to silver. Inspect both sides of the connection after saving.
+
+| Where to look | What to verify |
+|---|---|
+| S3 → bronze → Properties → Event notifications | The matching event types, key prefix, suffix and Lambda destination |
+| Lambda → Configuration → Permissions → Resource-based policy | Principal `s3.amazonaws.com`, action `lambda:InvokeFunction`, source bucket ARN and source account condition |
+| IAM → transformation execution role | Initially logging only. Object permissions follow later. |
+
+The notification rule selects uploads. The resource policy permits S3 to invoke the function. The execution role controls what the running code can do. A different CSV in the same prefix can trigger the function even if the role cannot read that key. See [S3 with Lambda](https://docs.aws.amazon.com/lambda/latest/dg/with-s3.html) and [S3 key filters](https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-how-to-filtering.html).
+
+### Upload and overwrite a controlled sample
+
+Save `example.csv` with LF line endings and a final newline. These yields are synthetic. The out-of-order dates and blank field give us two predictable cleaning checks.
+
+```csv
+date,DGS10
+2026-12-22,4.31
+2026-12-18,4.27
+2026-12-21,
+2026-12-17,4.25
+```
+
+Upload it to `fred/event-test/example.csv`. Find its key in `/aws/lambda/fred-transform-layer-test` under **Monitor → View CloudWatch logs**. Upload the identical file to the same key again and compare request IDs.
+
+**Observed.** Both invocations logged `ObjectCreated:Put`, the expected bucket, the same decoded key and 71 bytes. The IDs began with `f1ed4432` and `bef258dd`. The function knew the file size before it had read permission. The second upload was a new write. We did not test duplicate delivery of a single event, wrong prefixes, wrong suffixes or nested prefixes in AWS.
+
+## Develop and verify the transformation
+
+### Define the silver contract
+
+Accept exactly the headers `date,DGS10`. Validate dates, drop blank rates, retain zero, reject nonnumeric and nonfinite rates, reject an empty result and sort by calendar date. Preserve percentage units, so 4.25 means 4.25%. Keep blank observations in bronze for future calendar analysis. The output columns are `observation_date`, `series_id` and `yield_percent`. Only DGS10 is supported.
+
+The handler passes bytes in and receives bytes back. This keeps the small snapshot in memory. The final module below includes the row counts used for operational logging. Save both files at the lab root.
+
+::: {.callout-note collapse="true"}
+## transform.py
+
+```python
+"""Turn a bronze DGS10 CSV into a complete silver Parquet snapshot."""
+
+from io import BytesIO
+
+import numpy as np
+import pandas as pd
+
+
+def transform(raw: bytes) -> bytes:
+    """Return just the Parquet bytes for the existing lab checks."""
+    body, _, _ = transform_with_counts(raw)
+    return body
+
+
+def transform_with_counts(raw: bytes) -> tuple[bytes, int, int]:
+    """Return the Parquet snapshot, input row count and output row count."""
+    # Keep blanks distinct from other text, such as an invalid rate of "N/A".
+    data = pd.read_csv(BytesIO(raw), dtype=str, keep_default_na=False)
+    if list(data.columns) != ["date", "DGS10"]:
+        raise ValueError("Expected date,DGS10")
+
+    dates = pd.to_datetime(data["date"], format="%Y-%m-%d", errors="raise")
+    if dates.isna().any():
+        raise ValueError("Missing observation date")
+
+    rates = data["DGS10"].str.strip()
+    keep = rates.ne("")
+    if not keep.any():
+        raise ValueError("No usable observations")
+    yields = pd.to_numeric(rates[keep], errors="raise").astype(float)
+    if not np.isfinite(yields).all():
+        raise ValueError("Expected finite yields")
+
+    # Use calendar dates and keep the original units (4.25 means 4.25%).
+    silver = pd.DataFrame({
+        "observation_date": dates[keep].dt.date,
+        "series_id": "DGS10",
+        "yield_percent": yields,
+    }).sort_values("observation_date")
+
+    # Returning bytes lets the same function work locally and inside Lambda.
+    body = silver.to_parquet(engine="pyarrow", compression="snappy", index=False)
+    return body, len(data), len(silver)
+```
+:::
+
+::: {.callout-note collapse="true"}
+## check_transform.py
+
+```python
+"""Run the lab offline with the sample CSV beside this script."""
+
+from datetime import date
+from io import BytesIO
+from pathlib import Path
+
+import pyarrow.parquet as pq
+
+from transform import transform
+
+
+def main():
+    source = Path(__file__).with_name("example.csv")
+    target = source.with_suffix(".parquet")
+    raw = source.read_bytes()
+    target.write_bytes(transform(raw))
+    table = pq.read_table(target)
+    assert table.to_pydict() == {
+        "observation_date": [date(2026, 12, day) for day in (17, 18, 22)],
+        "series_id": ["DGS10"] * 3,
+        "yield_percent": [4.25, 4.27, 4.31],
+    }
+    # Compare the data from two independent runs, including column types.
+    assert pq.read_table(BytesIO(transform(raw))).equals(table)
+    zero = transform(b"date,DGS10\n2026-12-17,0\n")
+    assert pq.read_table(BytesIO(zero))["yield_percent"].to_pylist() == [0.0]
+
+    for row in ["bad-date,4", ",4", "2026-12-17,invalid", "2026-12-17,"]:
+        try:
+            transform(f"date,DGS10\n{row}\n".encode())
+        except ValueError:
+            continue
+        raise AssertionError(f"Unexpectedly accepted {row!r}")
+
+    print(table.schema.remove_metadata())
+    print(table.to_pandas().to_string(index=False))
+    print(f"Verified {target.name} ({target.stat().st_size} bytes)")
+
+
+if __name__ == "__main__":
+    main()
+```
+:::
+
+```bash
+uv run python check_transform.py
+```
+
+The check writes `example.parquet`, reopens it, compares repeated runs and exercises invalid inputs. It produced the three rows below. The local file occupied 2,394 bytes. For three rows the schema and encoding overhead outweighed any compression savings.
+
+| Observation date | Series | Yield (%) |
+|---|---|---:|
+| 2026-12-17 | DGS10 | 4.25 |
+| 2026-12-18 | DGS10 | 4.27 |
+| 2026-12-22 | DGS10 | 4.31 |
+
+### Package PyArrow as a second layer
+
+The first layer already supplied fredapi 0.5.2, NumPy 2.5.5, pandas 3.1.2, python-dateutil 4.0.0 and tzdata 2026.6. Reuse version 1 from the earlier lab. If rebuilding it, use the earlier project's pinned requirements and a separate clean directory.
+
+```bash
+uv pip install --target build/fred-layer/python --python-version 3.14 \
+  --python-platform x86_64-manylinux_2_28 --only-binary :all: --no-deps \
+  -r ../20261222-fred-download-layer/requirements.txt
+(cd build/fred-layer && zip -rq ../fred-python-dependencies.zip python)
+```
+
+The full PyArrow installation plus the existing layer exceeded the [Lambda deployment quota](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html). Splitting packages across layers does not reset the 250 MiB uncompressed allowance. We omitted the optional Arrow Flight transport, tests and development files from the second ZIP. This is a workload-specific build. Repeat the compatibility tests after any dependency change.
+
+::: {.callout-note collapse="true"}
+## build_pyarrow_layer.py
+
+```python
+"""Package the staged PyArrow wheel for this lab's Lambda runtime.
+
+From this directory, stage the wheel first in a fresh build directory:
+uv pip install --target build/pyarrow-layer/python --python-version 3.14 \
+    --python-platform x86_64-manylinux_2_28 --only-binary :all: --no-deps pyarrow==26.0.1
+Then run: uv run python build_pyarrow_layer.py
+"""
+
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+
+BUILD = Path(__file__).resolve().parent / "build"
+LAYER = BUILD / "pyarrow-layer"
+
+
+def main():
+    metadata = LAYER / "python/pyarrow-26.0.1.dist-info/WHEEL"
+    if "cp314-cp314-manylinux_2_28_x86_64" not in metadata.read_text():
+        raise ValueError("Expected the Python 3.14 Linux x86_64 wheel")
+
+    output = BUILD / "pyarrow-parquet.zip"
+    with ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
+        for folder in (metadata.parent, LAYER / "python/pyarrow"):
+            for path in sorted(folder.rglob("*")):
+                if not path.is_file():
+                    continue
+                name = path.relative_to(LAYER)
+                # Skip development files and the optional Arrow Flight transport.
+                if {"tests", "include", "__pycache__"}.intersection(name.parts):
+                    continue
+                if "flight" in path.name or path.suffix in {".pyx", ".pxd", ".pxi"}:
+                    continue
+                archive.write(path, name)
+
+    with ZipFile(output) as archive:
+        size = sum(entry.file_size for entry in archive.infolist())
+    print(f"{output.name}: {output.stat().st_size:,} bytes zipped, {size:,} unpacked")
+
+
+if __name__ == "__main__":
+    main()
+```
+:::
+
+```bash
+uv pip install --target build/pyarrow-layer/python --python-version 3.14 \
+  --python-platform x86_64-manylinux_2_28 --only-binary :all: --no-deps \
+  pyarrow==26.0.1
+uv run python build_pyarrow_layer.py
+unzip -tq build/pyarrow-parquet.zip
+```
+
+| Archive used in the experiment | Unpacked bytes |
+|---|---:|
+| FRED dependency layer v1 | 97,523,519 |
+| PyArrow layer v1 | 128,975,820 |
+| Both layers before application code | 226,499,339 |
+
+The new archive was 41,008,240 bytes compressed. We checked the two ZIPs for duplicate file paths and ran the transformation against the merged contents under Python 3.14. In **Lambda → Layers → Create layer**, publish `build/pyarrow-parquet.zip` as `pyarrow-parquet` for Python 3.14 and x86_64. Attach both custom layers to the transformation function in the order shown earlier. AWS merges their `python/` directories into `/opt/python`. Files at the same path can collide, and packages in the application directory can shadow layer packages. See [building Python layers](https://docs.aws.amazon.com/lambda/latest/dg/python-layers.html) and [layer merge order](https://docs.aws.amazon.com/lambda/latest/dg/adding-layers.html).
+
+### Check both layers in Lambda
+
+Under **Configuration → General configuration**, set memory to 512 MB and timeout to 30 seconds. For an exact replay of the intermediate deployment, save these two earlier versions inside `build/layer-check/`.
+
+::: {.callout-note collapse="true"}
+## layer-check.zip → lambda_function.py
+
+```python
+"""Check both Lambda layers locally in memory and log S3 upload metadata."""
+
+import json
+import sys
+from datetime import date
+from io import BytesIO
+from urllib.parse import unquote_plus
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from transform import transform
+
+
+def check_layers():
+    # __file__ shows which copy Python imported when multiple paths are available.
+    report = {
+        "python": sys.version.split()[0],
+        "sys_path": sys.path,
+        "libraries": {
+            module.__name__: {"version": module.__version__, "path": module.__file__}
+            for module in (np, pd, pa)
+        },
+    }
+    print(json.dumps(report))
+
+    # Run the actual transformation and read the Parquet bytes back without S3.
+    raw = b"date,DGS10\n2026-12-22,4.31\n2026-12-21,\n2026-12-18,4.27\n"
+    body = transform(raw)
+    table = pq.read_table(BytesIO(body))
+    expected = {
+        "observation_date": [date(2026, 12, 18), date(2026, 12, 22)],
+        "series_id": ["DGS10", "DGS10"],
+        "yield_percent": [4.27, 4.31],
+    }
+    if table.to_pydict() != expected:
+        raise ValueError("Parquet data did not match the expected DGS10 observations")
+
+    report["parquet"] = {"verified": True, "rows": table.num_rows, "bytes": len(body)}
+    print(json.dumps(report["parquet"]))
+    return report
+
+
+def lambda_handler(event, context):
+    if event.get("check_layers") is True:
+        return check_layers()
+
+    # S3's notification setup check has no Records array.
+    if event.get("Event") == "s3:TestEvent":
+        print(json.dumps({"event": "s3:TestEvent"}))
+        return
+
+    for record in event["Records"]:
+        source = record["s3"]
+        details = {
+            "event": record["eventName"],
+            "bucket": source["bucket"]["name"],
+            "key": unquote_plus(source["object"]["key"]),
+            "bytes": source["object"]["size"],
+        }
+        print(json.dumps(details))
+```
+:::
+
+::: {.callout-note collapse="true"}
+## layer-check.zip → transform.py
+
+```python
+"""Turn a bronze DGS10 CSV into a complete silver Parquet snapshot."""
+
+from io import BytesIO
+
+import numpy as np
+import pandas as pd
+
+
+def transform(raw: bytes) -> bytes:
+    # Keep blanks distinct from other text, such as an invalid rate of "N/A".
+    data = pd.read_csv(BytesIO(raw), dtype=str, keep_default_na=False)
+    if list(data.columns) != ["date", "DGS10"]:
+        raise ValueError("Expected date,DGS10")
+
+    dates = pd.to_datetime(data["date"], format="%Y-%m-%d", errors="raise")
+    if dates.isna().any():
+        raise ValueError("Missing observation date")
+
+    rates = data["DGS10"].str.strip()
+    keep = rates.ne("")
+    if not keep.any():
+        raise ValueError("No usable observations")
+    yields = pd.to_numeric(rates[keep], errors="raise").astype(float)
+    if not np.isfinite(yields).all():
+        raise ValueError("Expected finite yields")
+
+    # Use calendar dates and keep the original units (4.25 means 4.25%).
+    silver = pd.DataFrame({
+        "observation_date": dates[keep].dt.date,
+        "series_id": "DGS10",
+        "yield_percent": yields,
+    }).sort_values("observation_date")
+
+    # Returning bytes lets the same function work locally and inside Lambda.
+    return silver.to_parquet(engine="pyarrow", compression="snappy", index=False)
+```
+:::
+
+```bash
+zip -j layer-check.zip build/layer-check/lambda_function.py build/layer-check/transform.py
+```
+
+Upload `layer-check.zip` to the transformation function. Create the private event `VerifyLambdaLayers` containing `{"check_layers": true}`. Run it twice. The code reports the actual import paths and performs a small in-memory Parquet round trip. Its three-row fixture differs from the four-row CSV uploaded earlier.
+
+**Observed.** Lambda ran Python 3.14.10. NumPy 2.5.5, pandas 3.1.2 and PyArrow 26.0.1 all loaded from their package directories beneath `/opt/python`. The check returned two verified rows and 2,382 bytes. The second invocation had no reported initialization phase.
+
+## Connect the two functions
+
+### Authorize and deploy the transformation
+
+In IAM, open the transformation execution role. Choose **Add permissions → Create inline policy → JSON** and add the following policy as `FredBronzeToSilverEventTest`. It allows reads from two bronze keys and writes to two silver keys. The event supplies the key, so listing the bucket is unnecessary. See the [S3 API permission mapping](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html).
+
+::: {.callout-note collapse="true"}
+## transform-s3-policy.json
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadBronzeCsv",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": [
+        "arn:aws:s3:::pritamdalal-data-lake-bronze/fred/event-test/example.csv",
+        "arn:aws:s3:::pritamdalal-data-lake-bronze/fred/event-test/DGS10.csv"
+      ]
+    },
+    {
+      "Sid": "WriteSilverParquet",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": [
+        "arn:aws:s3:::pritamdalal-data-lake-silver/fred/event-test/example.parquet",
+        "arn:aws:s3:::pritamdalal-data-lake-silver/fred/event-test/DGS10.parquet"
+      ]
+    }
+  ]
+}
+```
+:::
+
+In **Configuration → Environment variables** set `SILVER_BUCKET` to `pritamdalal-data-lake-silver`. Use the bucket name alone. The handler validates the source, decodes each key and changes only the final extension. Unexpected inputs are skipped. Read, parsing and write errors propagate so Lambda can apply its [asynchronous retry behavior](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-error-handling.html). The success log comes after the write.
+
+::: {.callout-note collapse="true"}
+## lambda_function.py
+
+```python
+"""Convert approved bronze DGS10 uploads to silver Parquet snapshots."""
+
+import json
+import os
+import sys
+from contextlib import closing
+from datetime import date
+from io import BytesIO
+from urllib.parse import unquote_plus
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from transform import transform, transform_with_counts
+
+BRONZE = "pritamdalal-data-lake-bronze"
+INPUTS = {"fred/event-test/example.csv", "fred/event-test/DGS10.csv"}
+
+
+def create_s3_client():
+    # The layer check can run without AWS credentials or a client.
+    import boto3
+
+    return boto3.client("s3")
+
+
+def check_layers():
+    # __file__ shows which copy Python imported when multiple paths are available.
+    report = {
+        "python": sys.version.split()[0],
+        "sys_path": sys.path,
+        "libraries": {
+            module.__name__: {"version": module.__version__, "path": module.__file__}
+            for module in (np, pd, pa)
+        },
+    }
+    print(json.dumps(report))
+
+    # Run the actual transformation and read the Parquet bytes back without S3.
+    raw = b"date,DGS10\n2026-12-22,4.31\n2026-12-21,\n2026-12-18,4.27\n"
+    body = transform(raw)
+    table = pq.read_table(BytesIO(body))
+    expected = {
+        "observation_date": [date(2026, 12, 18), date(2026, 12, 22)],
+        "series_id": ["DGS10", "DGS10"],
+        "yield_percent": [4.27, 4.31],
+    }
+    if table.to_pydict() != expected:
+        raise ValueError("Parquet data did not match the expected DGS10 observations")
+
+    report["parquet"] = {"verified": True, "rows": table.num_rows, "bytes": len(body)}
+    print(json.dumps(report["parquet"]))
+    return report
+
+
+def lambda_handler(event, context):
+    if event.get("check_layers") is True:
+        return check_layers()
+
+    # S3's notification setup check has no Records array.
+    if event.get("Event") == "s3:TestEvent":
+        print(json.dumps({"event": "s3:TestEvent"}))
+        return
+
+    target = os.environ.get("SILVER_BUCKET", "").strip()
+    if not target or target == BRONZE or "/" in target:
+        raise ValueError("Set SILVER_BUCKET to a separate bucket name without a path")
+
+    s3 = None
+    for record in event["Records"]:
+        if record.get("eventSource") != "aws:s3" or not record["eventName"].startswith("ObjectCreated:"):
+            print("Skipped an event other than S3 object creation")
+            continue
+
+        source = record["s3"]
+        key = unquote_plus(source["object"]["key"])
+        if source["bucket"]["name"] != BRONZE or key not in INPUTS:
+            print("Skipped an unexpected bucket or key")
+            continue
+
+        if s3 is None:
+            s3 = create_s3_client()
+        # Read the current snapshot at this key. Let failures propagate to Lambda.
+        response = s3.get_object(Bucket=BRONZE, Key=key)
+        with closing(response["Body"]) as stream:
+            raw = stream.read()
+        body, rows_in, rows_out = transform_with_counts(raw)
+        output_key = key.removesuffix(".csv") + ".parquet"
+        s3.put_object(
+            Bucket=target,
+            Key=output_key,
+            Body=body,
+            ContentType="application/vnd.apache.parquet",
+        )
+        print(json.dumps({
+            "event": record["eventName"],
+            "source": f"s3://{BRONZE}/{key}",
+            "destination": f"s3://{target}/{output_key}",
+            "rows_in": rows_in,
+            "rows_out": rows_out,
+            "bytes_in": len(raw),
+            "bytes_out": len(body),
+        }))
+```
+:::
+
+::: {.callout-note collapse="true"}
+## check_handler.py
+
+```python
+"""Offline handler tests. Replace the AWS client before invoking the handler."""
+
+import json
+import os
+import unittest
+from contextlib import redirect_stdout
+from copy import deepcopy
+from io import BytesIO, StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+import pyarrow.parquet as pq
+
+import lambda_function as app
+from event_demo import event
+
+SILVER = "pritamdalal-data-lake-silver"
+SAMPLE = Path(__file__).with_name("example.csv").read_bytes()
+
+
+class HandlerTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, SILVER_BUCKET=SILVER))
+        self.client = self.enterContext(patch.object(app, "create_s3_client"))
+        self.s3 = self.client.return_value
+        self.s3.get_object.side_effect = lambda **kwargs: {"Body": BytesIO(SAMPLE)}
+        self.logs = self.enterContext(redirect_stdout(StringIO()))
+
+    def test_both_keys_and_overwrite(self):
+        upload = deepcopy(event)
+        sample = deepcopy(upload["Records"][0])
+        sample["s3"]["object"]["key"] = "fred%2Fevent-test%2Fexample.csv"
+        upload["Records"].extend([sample, sample])
+        app.lambda_handler(upload, None)
+        logs = [json.loads(line) for line in self.logs.getvalue().splitlines()]
+        self.assertEqual(len(logs), 3)
+        self.assertEqual(self.s3.put_object.call_count, 3)
+        for i, name in enumerate(["DGS10", "example", "example"]):
+            key = f"fred/event-test/{name}"
+            self.assertEqual(self.s3.get_object.call_args_list[i].kwargs,
+                             {"Bucket": app.BRONZE, "Key": key + ".csv"})
+            write = self.s3.put_object.call_args_list[i].kwargs
+            self.assertEqual(write["Bucket"], SILVER)
+            self.assertEqual(write["Key"], key + ".parquet")
+            table = pq.read_table(BytesIO(write["Body"]))
+            self.assertEqual(table["yield_percent"].to_pylist(), [4.25, 4.27, 4.31])
+            self.assertEqual((logs[i]["rows_in"], logs[i]["rows_out"]), (4, 3))
+            self.assertEqual(logs[i]["bytes_out"], len(write["Body"]))
+
+    def test_skip_unexpected_inputs(self):
+        app.lambda_handler({"Event": "s3:TestEvent"}, None)
+        upload = deepcopy(event)
+        record = upload["Records"][0]
+        record["s3"]["bucket"]["name"] = SILVER
+        app.lambda_handler(upload, None)
+        record["s3"]["bucket"]["name"] = app.BRONZE
+        for key in ["fred/event-test/DGS2.csv", "elsewhere/example.csv"]:
+            record["s3"]["object"]["key"] = key
+            app.lambda_handler(upload, None)
+        self.client.assert_not_called()
+
+    def test_configuration(self):
+        for target in ["", app.BRONZE, "s3://" + SILVER]:
+            os.environ["SILVER_BUCKET"] = target
+            with self.assertRaises(ValueError):
+                app.lambda_handler(event, None)
+        self.client.assert_not_called()
+
+    def test_layer_check(self):
+        self.assertTrue(app.lambda_handler({"check_layers": True}, None)["parquet"]["verified"])
+        self.client.assert_not_called()
+
+    def test_failures_propagate(self):
+        self.s3.get_object.side_effect = PermissionError()
+        with self.assertRaises(PermissionError):
+            app.lambda_handler(event, None)
+        self.s3.get_object.side_effect = [{"Body": BytesIO(b"date,DGS10\n2026-12-22,bad\n")},
+                                          {"Body": BytesIO(SAMPLE)}]
+        with self.assertRaises(ValueError):
+            app.lambda_handler(event, None)
+        self.s3.put_object.assert_not_called()
+        self.s3.put_object.side_effect = PermissionError()
+        with self.assertRaises(PermissionError):
+            app.lambda_handler(event, None)
+        self.assertEqual(self.logs.getvalue(), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
+```
+:::
+
+Use the final `transform.py` from the local transformation section. The offline checks substitute a mock S3 client and verify permissions failures, invalid input, both approved names, repeated processing and the layer diagnostic.
+
+```bash
+uv run python check_handler.py
+zip fred-transform.zip lambda_function.py transform.py
+unzip -tq fred-transform.zip
+```
+
+Upload `fred-transform.zip` to **fred-transform-layer-test**. Leave its trigger and both layers attached. Re-upload `example.csv` to bronze. Look for four rows in, three rows out and the new silver object at `fred/event-test/example.parquet`. Download it to `build/silver/example.parquet`, keeping the local reference separate.
+
+::: {.callout-note collapse="true"}
+## compare_silver.py
+
+```python
+"""Compare the downloaded silver sample with the local reference, offline."""
+
+from pathlib import Path
+
+import pyarrow.parquet as pq
+
+LAB = Path(__file__).resolve().parent
+
+
+def compare(reference: Path, downloaded: Path) -> None:
+    if reference.samefile(downloaded):
+        raise ValueError("Choose a separate download for the silver sample.")
+
+    expected = pq.read_table(reference)
+    actual = pq.read_table(downloaded)
+    # Compare the columns and their types independently of writer metadata.
+    if not expected.schema.equals(actual.schema, check_metadata=False):
+        raise ValueError(f"Schema mismatch. Expected {expected.schema}, got {actual.schema}")
+    if not expected.equals(actual, check_metadata=False):
+        raise ValueError(f"Rows differ. Expected {expected.to_pylist()}, got {actual.to_pylist()}")
+
+    print(actual.to_pandas().to_string(index=False))
+    print(f"Schema, row order and all {actual.num_rows} rows match.")
+    # A different Parquet encoding can still represent the same table.
+    print("Identical file bytes:", reference.read_bytes() == downloaded.read_bytes())
+
+
+if __name__ == "__main__":
+    compare(LAB / "example.parquet", LAB / "build/silver/example.parquet")
+```
+:::
+
+Run `uv run python compare_silver.py`. The downloaded and local files matched on schema, dates, row order, yields and all 2,394 bytes. Equivalent tables can have different encodings, so the byte comparison is a separate result.
+
+### Redirect the manual ingestion function
+
+Add the following **additional** inline policy named `FredBronzeEventTestWrite` to `lambda-fred-download-layer-test-role`. Keep the original Parameter Store permission. The ingestion role only needs to write the DGS10 bronze key for this step.
+
+::: {.callout-note collapse="true"}
+## ingestion-s3-policy.json
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "WriteBronzeEventTestDGS10",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::pritamdalal-data-lake-bronze/fred/event-test/DGS10.csv"
+    }
+  ]
+}
+```
+:::
+
+On **fred-download-layer-test**, set `BRONZE_BUCKET=pritamdalal-data-lake-bronze` and `BRONZE_PREFIX=fred/event-test/` using [Lambda environment variables](https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html). The revised application reads the API key during invocation. Empty downloads cannot replace the existing snapshot. Only the first dependency layer is needed here.
+
+::: {.callout-note collapse="true"}
+## download_fred_lambda_function.py
+
+```python
+"""Write the complete DGS10 series to the configured bronze test prefix."""
+
+import os
+
+SERIES_ID = "DGS10"
+
+
+def destination():
+    """Validate the destination before contacting AWS or FRED."""
+    bucket = os.environ.get("BRONZE_BUCKET", "").strip()
+    prefix = os.environ.get("BRONZE_PREFIX", "").strip().rstrip("/")
+    if not bucket or "/" in bucket:
+        raise ValueError("Set BRONZE_BUCKET to a bucket name without a path")
+    if not prefix or prefix.startswith("/") or "//" in prefix:
+        raise ValueError("Set BRONZE_PREFIX to a relative S3 prefix")
+    return bucket, f"{prefix}/{SERIES_ID}.csv"
+
+
+def download_series():
+    import boto3
+    from fredapi import Fred
+
+    parameter = boto3.client("ssm").get_parameter(
+        Name="FRED_API_KEY", WithDecryption=True
+    )
+    fred = Fred(api_key=parameter["Parameter"]["Value"])
+    return fred.get_series(SERIES_ID)
+
+
+def lambda_handler(event, context):
+    bucket, key = destination()
+    import boto3
+
+    data = download_series()
+    if data.dropna().empty:
+        raise ValueError("No usable DGS10 observations; leaving bronze unchanged")
+
+    # Keep blank yields in bronze. The transformation filters them in silver.
+    csv = data.to_csv(
+        index_label="date", header=[SERIES_ID], date_format="%Y-%m-%d", na_rep=""
+    )
+    body = csv.encode("utf-8")
+    response = boto3.client("s3").put_object(
+        Bucket=bucket, Key=key, Body=body, ContentType="text/csv"
+    )
+    return {
+        "status_code": response["ResponseMetadata"]["HTTPStatusCode"],
+        "series_id": SERIES_ID,
+        "observations": len(data),
+        "nonblank_yields": int(data.count()),
+        "bytes": len(body),
+        "s3_uri": f"s3://{bucket}/{key}",
+    }
+```
+:::
+
+::: {.callout-note collapse="true"}
+## check_ingestion.py
+
+```python
+"""Offline pipeline check with mocked Parameter Store, FRED and S3."""
+import json
+import os
+import sys
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.parse import quote_plus
+
+import pandas as pd
+import pyarrow.parquet as pq
+
+import download_fred_lambda_function as ingest
+import lambda_function as transform
+
+
+def main():
+    folder = Path(__file__).resolve().parent
+    policy = json.loads((folder / "ingestion-s3-policy.json").read_text())
+    settings = {
+        "BRONZE_BUCKET": transform.BRONZE,
+        "BRONZE_PREFIX": "fred/event-test/",
+        "SILVER_BUCKET": "pritamdalal-data-lake-silver",
+    }
+    ssm, s3, fredapi, boto3 = Mock(), Mock(), Mock(), Mock()
+    boto3.client.side_effect = {"ssm": ssm, "s3": s3}.__getitem__
+    ssm.get_parameter.return_value = {"Parameter": {"Value": object()}}
+    s3.put_object.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+    get_series = fredapi.Fred.return_value.get_series
+    sample = (folder / "example.csv").read_bytes()
+    series = pd.read_csv(BytesIO(sample), parse_dates=["date"], index_col="date")["DGS10"]
+
+    with patch.dict(sys.modules, {"boto3": boto3, "fredapi": fredapi}), patch.dict(
+        os.environ, settings
+    ):
+        for variable in ("BRONZE_PREFIX", "BRONZE_BUCKET"):
+            with patch.dict(os.environ, {variable: ""}):
+                try:
+                    ingest.lambda_handler({}, None)
+                except ValueError:
+                    continue
+                raise AssertionError("Missing destination accepted")
+        boto3.client.assert_not_called()
+        get_series.return_value = series.dropna().iloc[:0]
+        try:
+            ingest.lambda_handler({}, None)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Empty input accepted")
+        s3.put_object.assert_not_called()
+
+        get_series.return_value = series
+        result = ingest.lambda_handler({}, None)
+        bronze = s3.put_object.call_args.kwargs
+        bucket, key = bronze["Bucket"], bronze["Key"]
+        assert policy["Statement"][0]["Resource"] == f"arn:aws:s3:::{bucket}/{key}"
+        assert bronze["Body"] == sample
+        assert result["observations"] == 4 and result["nonblank_yields"] == 3
+        print(result)
+
+        # Simulate the notification from the actual mocked write.
+        record = {
+            "eventSource": "aws:s3",
+            "eventName": "ObjectCreated:Put",
+            "s3": {"bucket": {"name": bucket}, "object": {"key": quote_plus(key)}},
+        }
+        s3.get_object.return_value = {"Body": BytesIO(bronze["Body"])}
+        transform.lambda_handler({"Records": [record]}, None)
+        s3.get_object.assert_called_once_with(Bucket=bucket, Key=key)
+        assert s3.put_object.call_count == 2
+        silver = s3.put_object.call_args.kwargs
+        assert silver["Bucket"] == settings["SILVER_BUCKET"]
+        assert silver["Key"] == "fred/event-test/DGS10.parquet"
+        assert pq.read_table(BytesIO(silver["Body"])).equals(pq.read_table(folder / "example.parquet"))
+        print("Silver table matches the reference.")
+
+
+if __name__ == "__main__":
+    main()
+```
+:::
+
+Save `ingestion-s3-policy.json` alongside the test. The test replaces Parameter Store, FRED and S3 with mocks and passes an event derived from the actual simulated write into the transformation handler.
+
+```bash
+uv run python check_ingestion.py
+zip fred-ingest-bronze.zip download_fred_lambda_function.py
+unzip -tq fred-ingest-bronze.zip
+```
+
+Upload this ZIP to **fred-download-layer-test**. Verify the original handler name. Allow time for the external request. The live handler took over 18 seconds in this run. Confirm both DGS10 keys are safe to replace. Invoke only ingestion with `{}` once. Look for the downstream request in CloudWatch and both new objects in S3. The ingestion response reports the bronze write. It cannot confirm the downstream outcome.
+
+## Reconcile the downloaded financial data
+
+Download both objects from `fred/event-test/` to the paths below. Use copies from the same run and avoid concurrent refreshes during verification.
+
+```text
+build/bronze/DGS10.csv
+build/silver/DGS10.parquet
+```
+
+Run `uv run python compare_dgs10.py`. The checker uses the standard CSV reader and decimal values from the CSV independently of the pandas transformation. It rejects duplicate source dates, checks the typed schema, then compares each sorted date, series ID and yield. It compares the decimal representation of each decoded floating-point value with the source. It does not re-query FRED.
+
+::: {.callout-note collapse="true"}
+## compare_dgs10.py
+
+```python
+"""Check downloaded DGS10 snapshots offline, independently of transform.py."""
+
+import csv
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+BUILD = Path(__file__).resolve().parent / "build"
+
+
+def compare(bronze: Path, silver: Path):
+    # A date identifies one observation in this single-series dataset.
+    observations = {}
+    with bronze.open(encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source)
+        if reader.fieldnames != ["date", "DGS10"]:
+            raise ValueError("Expected date,DGS10")
+        for row in reader:
+            day = date.fromisoformat(row["date"])
+            if day in observations or None in row or row["DGS10"] is None:
+                raise ValueError(f"Duplicate or malformed bronze row for {day}")
+            rate = row["DGS10"].strip()
+            observations[day] = Decimal(rate) if rate else None
+
+    expected = sorted((d, v) for d, v in observations.items() if v is not None)
+    table = pq.read_table(silver)
+    if (table.column_names != ["observation_date", "series_id", "yield_percent"]
+            or table.schema.types != [pa.date32(), pa.large_string(), pa.float64()]):
+        raise ValueError(f"Unexpected silver schema: {table.schema}")
+    if not expected or len(expected) != table.num_rows:
+        raise ValueError(f"Expected {len(expected)} usable rows, found {table.num_rows}")
+
+    for (day, rate), row in zip(expected, table.to_pylist(), strict=True):
+        if (row["observation_date"] != day or row["series_id"] != "DGS10"
+                or row["yield_percent"] is None or not rate.is_finite()
+                or Decimal(str(row["yield_percent"])) != rate):
+            raise ValueError(f"Expected {day} DGS10 {rate}, found {row}")
+
+    print(f"Bronze: {len(observations):,}, blanks: {len(observations)-len(expected):,}")
+    print(f"All {table.num_rows:,} silver dates and yields match in order.")
+    print(f"First: {expected[0][0]} {expected[0][1]}%, last: {expected[-1][0]} {expected[-1][1]}%")
+    before, after = bronze.stat().st_size, silver.stat().st_size
+    print(f"{before:,} to {after:,} bytes, reduction: {1-after/before:.2%}")
+
+
+if __name__ == "__main__":
+    compare(BUILD / "bronze/DGS10.csv", BUILD / "silver/DGS10.parquet")
+```
+:::
+
+### Verified findings from December 24
+
+| Check | Result |
+|---|---:|
+| Bronze rows | 16,951 |
+| Blank yields excluded | 723 |
+| Expected and actual silver rows | 16,228 |
+| Unexplained differences | 0 |
+| First valid observation | 1962-01-02 · 4.06% |
+| Latest valid observation | 2026-12-22 · 5.02% |
+| Bytes saved | 144,450 |
+
+The date, series and yield columns were Arrow `date32[day]`, `large_string` and `double`, respectively. All three used Snappy. The reduction of 53.87% compares a 268,121-byte CSV with a 123,671-byte Parquet file. Removing rows and changing the schema also affected size. The experiment cannot isolate compression savings. The live invocation reports and downloaded objects were available for reconciliation. The historical row counts above came from the downloads.
+
+### What the Lambda reports tell us
+
+All durations are milliseconds. A dash indicates no initialization duration was reported. Memory is allocated / maximum used, in MB. The two manual tests and two layer checks were consecutive pairs.
+
+| Invocation | Init | Handler | Billed | Memory |
+|---|---:|---:|---:|---:|
+| Manual diagnostic, first | 125.61 | 20.93 | 147 | 128 / 35 |
+| Manual diagnostic, second | — | 9.48 | 10 | 128 / 35 |
+| S3 sample upload | 105.50 | 1.97 | 108 | 128 / 35 |
+| S3 sample overwrite | 130.95 | 2.15 | 134 | 128 / 34 |
+| Two layers, first | 3,112.52 | 544.04 | 3,657 | 512 / 211 |
+| Two layers, second | — | 21.49 | 22 | 512 / 211 |
+| Sample CSV to silver | 2,947.48 | 1,628.52 | 4,576 | 512 / 243 |
+| Historical ingestion | 114.86 | 18,375.55 | 18,491 | 512 / 189 |
+| Historical transformation | 3,187.13 | 1,984.78 | 5,172 | 512 / 260 |
+
+A **cold start** includes initializing a new execution environment. A warm invocation can reuse a previous one. The diagnostic pair shows why a single run can mislead. The memory allocation and code changed together when we added layers. Ingestion also deferred imports until invocation while transformation imported the data libraries at module scope. We cannot attribute the entire timing difference to one package.
+
+The historical transformation used 17 MB more than the sample and took 356.26 ms longer in the handler. The two live functions accumulated 23.663 seconds of billed duration. Measuring end-to-end latency would also require timestamps for ingestion, delivery and completion. See [Lambda Python log fields](https://docs.aws.amazon.com/lambda/latest/dg/python-logging.html).
+
+## Troubleshooting and rollback
+
+| Symptom | First check |
+|---|---|
+| No downstream log | Check for a fresh write after deployment, the exact prefix and suffix, the destination policy and recent log streams. Allow for delivery delays. |
+| Notification received but read denied | Check the transformation role, exact object ARN and encryption settings. Invocation permission is independent of object access. |
+| Import or native library failure | Check runtime, CPU architecture, layer version, archive root and reported module paths. |
+| Stale silver object | Check the success log and object timestamp. A skipped key or failed conversion leaves the previous object visible. |
+| Count mismatch | Check that both files represent the same upload, then inspect blank rates and duplicate dates. |
+
+**Rollback plan.** Stop new manual uploads, remove only the lab notification and allow outstanding invocations to finish. Check the corresponding invocation permission. Restore the previous manual ingestion ZIP and settings before removing its added write policy. Review test objects, function, logs and dedicated permissions for retention. Preserve the original schedule, shared layer, unrelated resources and evidence needed for future exercises. Cleanup was not demonstrated.
+
+## Open questions
+
+How can we preserve the exact input available on a historical date? How should a late notification or replay be prevented from replacing newer silver data? The experiment reads the current object at a key. A later overwrite can change what an earlier event sees. [S3 notification delivery](https://docs.aws.amazon.com/AmazonS3/latest/userguide/EventNotifications.html) can include duplicates and out-of-order events. A useful follow-up experiment would upload two revisions of DGS10, replay the earlier notification and check which revision ends up in silver.
